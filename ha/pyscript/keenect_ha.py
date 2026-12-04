@@ -6,6 +6,12 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.6.22 — the heating/cooling runtime and cost counters (hr/hc/cr/cc)
+moved out of STATE_ENTITY into their own input_text (COST_STATE_ENTITY). The
+main blob had grown to 256-263 chars, so _save_state dropped them and the
+counters restarted from 0 after an HA restart. On startup each counter takes
+the highest of the new entity, the old blob keys and the live sensor.
+
 Version: 2.6.21 — vent health check no longer reports false "stale" for
 ZHA Keens: pressure is compared at 3 decimals instead of as an integer
 (_round_health_value). ZHA pressure is ~14.25, so the integer rounding
@@ -660,6 +666,20 @@ VENT_HEALTH_ENTITY = "input_text.keenect_vent_health_state"
 # _save_vent_health_state().
 SAVED_SETPOINTS_ENTITY = "input_text.keenect_saved_setpoints"
 
+# Dedicated entity for the cost/runtime counters (2.6.22). They used to ride
+# in STATE_ENTITY as hr/hc/cr/cc, but that blob reached 256-263 chars and
+# _save_state dropped them every time. Same WS-API-created input_text pattern
+# as the two entities above; until it exists the save fails silently (debug).
+# Format: "hr:<h>;hc:<$>;cr:<h>;cc:<$>".
+COST_STATE_ENTITY = "input_text.keenect_cost_state"
+# (code, _st key, decimals, published sensor or None)
+_COST_FIELDS = [
+    ("hr", "heat_runtime", 4, "sensor.hvac_heat_runtime"),
+    ("hc", "heat_cost", 2, "sensor.hvac_heat_cost"),
+    ("cr", "cool_runtime", 4, "sensor.hvac_cool_runtime"),
+    ("cc", "cool_cost", 2, None),
+]
+
 # Zone name <-> compact code for setpoint log persistence (255 char limit)
 # Populated dynamically by _build_derived_maps() at startup; static values are fallback
 _ZONE_TO_CODE = {"Ben": "b", "Gene": "g", "Mbr": "m", "First Floor": "f"}
@@ -791,25 +811,76 @@ def _save_state():
         "lon": int(_st.get("last_hvac_on_time", 0) or 0),
         "lof": int(_st.get("last_hvac_off_time", 0) or 0),
     }
-    # P7: Include cost tracking counters (heating/cooling runs and cycles)
-    cost_keys = {
-        "hr": round(_st.get("heat_runtime", 0), 4),
-        "hc": round(_st.get("heat_cost", 0), 2),
-        "cr": round(_st.get("cool_runtime", 0), 4),
-        "cc": round(_st.get("cool_cost", 0), 2),
-    }
-    data.update(cost_keys)
+    # Cost counters live in COST_STATE_ENTITY since 2.6.22 (this blob had no
+    # room left for them); saved at the same moments as the main state.
+    _save_cost_state()
     try:
         val = json_mod.dumps(data, separators=(",", ":"))
-        # Safety: input_text has 255 char limit — drop cost keys if too long
         if len(val) > 255:
-            log.warning(f"keenect: state JSON {len(val)} chars > 255, dropping cost keys")
-            for ck in ("hr", "hc", "cr", "cc"):
-                data.pop(ck, None)
-            val = json_mod.dumps(data, separators=(",", ":"))
+            log.error(f"keenect: state JSON {len(val)} chars > 255, input_text will reject it")
         input_text.set_value(entity_id=STATE_ENTITY, value=val)
     except Exception as e:
         log.error(f"keenect: failed to save state: {e}")
+
+
+def _save_cost_state():
+    """Persist the runtime/cost counters to COST_STATE_ENTITY (2.6.22).
+    Writes only when a rounded value changed, so a steady state causes no
+    recorder churn."""
+    parts = []
+    for code, key, nd, _sensor in _COST_FIELDS:
+        parts.append(f"{code}:{round(float(_st.get(key) or 0), nd)}")
+    val_str = ";".join(parts)
+    if val_str == _st.get("_last_cost_saved"):
+        return
+    try:
+        input_text.set_value(entity_id=COST_STATE_ENTITY, value=val_str)
+        _st["_last_cost_saved"] = val_str
+    except Exception as e:
+        # Debug, not error: expected until the helper is created via the WS API
+        # (see COST_STATE_ENTITY), same degrade as _save_vent_health_state().
+        log.debug(f"keenect: failed to save cost state (helper may not exist yet): {e}")
+
+
+def _restore_cost_state():
+    """Restore the runtime/cost counters after a restart or reload (2.6.22).
+
+    Each counter only ever increases, so every source below is a snapshot of
+    the same counter and the highest one is the newest:
+      - COST_STATE_ENTITY (written since 2.6.22);
+      - the legacy hr/hc/cr/cc keys from STATE_ENTITY, already put into _st
+        by _load_state() (0 when they were dropped for length);
+      - the published sensor.hvac_* state, still present after a pyscript
+        reload but gone after an HA restart.
+    Must run after _load_state()."""
+    saved = {}
+    try:
+        raw = state.get(COST_STATE_ENTITY)
+        if raw not in (None, "", " ", "unknown", "unavailable"):
+            for part in str(raw).split(";"):
+                fields = part.split(":")
+                if len(fields) == 2:
+                    try:
+                        saved[fields[0]] = float(fields[1])
+                    except ValueError:
+                        pass
+    except Exception as e:
+        log.debug(f"keenect: cost state entity not readable (may not exist yet): {e}")
+    for code, key, _nd, sensor in _COST_FIELDS:
+        best = float(_st.get(key) or 0)
+        if code in saved:
+            best = max(best, saved[code])
+        if sensor:
+            try:
+                best = max(best, float(state.get(sensor)))
+            except Exception:
+                pass  # sensor missing/unknown after an HA restart
+        _st[key] = best
+    log.info(
+        "keenect: restored cost counters - "
+        + ", ".join([f"{key}={_st[key]}" for _c, key, _n, _s in _COST_FIELDS])
+    )
+    _save_cost_state()  # seed the entity now rather than at the next state change
 
 
 def _save_if_changed():
@@ -869,7 +940,8 @@ def _load_state():
                     )
                 ts = 0
             _st[dst_key] = ts
-        # P7: Restore cost tracking counters
+        # P7: Restore cost tracking counters (legacy keys, pre-2.6.22; the
+        # real restore is _restore_cost_state(), which takes the max with these)
         _st["heat_runtime"] = data.get("hr", 0.0)
         _st["heat_cost"] = data.get("hc", 0.0)
         _st["cool_runtime"] = data.get("cr", 0.0)
@@ -2888,6 +2960,7 @@ def on_startup():
         _restore_setpoint_log()
         _restore_vent_health_state()
         _restore_saved_setpoints_state()
+        _restore_cost_state()
         # Backgrounded (task.create): the real-status poll has no
         # business delaying the startup safety-sync/eval path above, and a
         # fetch failure here must never be able to touch furnace control.
