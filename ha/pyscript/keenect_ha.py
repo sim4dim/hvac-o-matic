@@ -6,6 +6,11 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.6.21 — vent health check no longer reports false "stale" for
+ZHA Keens: pressure is compared at 3 decimals instead of as an integer
+(_round_health_value). ZHA pressure is ~14.25, so the integer rounding
+made it look frozen.
+
 Version: 2.6.20 — the per-vent status rows (sensor.keenect_vent_real_<x>) now
 refresh as soon as a Keen cover's current_position changes
 (on_keen_position_change), not just every 10 min. The dashboard showed MBR
@@ -2333,10 +2338,14 @@ def _update_status():
 # ---------------------------------------------------------------------------
 def _round_health_value(sensor_id, raw_value):
     """Round a health-sensor reading for compact storage and change-detection.
-    Pressure readings are large (~98000+, mislabeled 'mbar' but actually Pa)
-    — integer resolution is plenty. Temperature needs one decimal."""
+    Pressure: 3 decimals. ZHA Keens report ~14.24-14.27 in steps of ~0.0145
+    (2.6.21). The old integer rounding was written for Hubitat's ~98000 Pa
+    readings and turned every ZHA reading into 14, so pressure never
+    "changed" and a room whose temperature held within 0.1°F for 30 min was
+    flagged stale (false "mbr_1 stale 1330m", 2026-12-04).
+    Temperature: one decimal."""
     if sensor_id.endswith("_pressure"):
-        return round(raw_value)
+        return round(raw_value, 3)
     return round(raw_value, 1)
 
 
