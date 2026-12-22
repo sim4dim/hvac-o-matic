@@ -669,10 +669,14 @@ light:
     chipset: WS2812
     pin: GPIO48
     num_leds: 1
-    rgb_order: GRB
+    channel_colors: GRB
     name: "Status LED"
     id: status_led
     internal: true
+    # Must start ON: the 500 ms interval writes colours straight to the LED, and since
+    # ESPHome 2026.12 those are scaled by the light's brightness, which is 0 while OFF.
+    initial_state:
+      state: ON
 
 # ---------------------------------------------------------------------------
 # Warning LED
