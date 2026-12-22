@@ -57,18 +57,22 @@ automation:
         data:
           title: "HVAC BYPASS ACTIVE"
           message: >
-            HVAC is in BYPASS and has been for 5+ min. The Pearl backup thermostat
-            is OFF, so the house is NOT being heated/cooled. The ESP32 handed off
-            control due to a safety trip or manual toggle. Investigate now.
+            HVAC has been in BYPASS for 5+ min: keenect is not in control and the
+            Pearl backup thermostat runs the furnace
+            ({{ states('climate.first_floor_pearl') }}, {{ state_attr('climate.first_floor_pearl', 'temperature') }}°).
+            If the Pearl is off, the house is NOT being heated or cooled.
+            Cause: safety trip, lost keenect heartbeat or manual toggle.
             Keenect status: {{ states('sensor.keenect_status') }}.
-            Outdoor temp: {{ states('sensor.gw1000_outdoor_temperature') }}°F.
+            Outdoor temp: {{ states('sensor.weewx_outdoor_temperature') }}°F.
           notification_id: hvac_bypass_active
       - service: notify.mobile_app_itelephone
         data:
           title: "HVAC BYPASS ACTIVE"
           message: >
-            HVAC is in BYPASS and has been for 5+ min. The Pearl backup thermostat
-            is OFF, so the house is NOT being heated/cooled. The ESP32 handed off
-            control due to a safety trip or manual toggle. Investigate now.
+            HVAC has been in BYPASS for 5+ min: keenect is not in control and the
+            Pearl backup thermostat runs the furnace
+            ({{ states('climate.first_floor_pearl') }}, {{ state_attr('climate.first_floor_pearl', 'temperature') }}°).
+            If the Pearl is off, the house is NOT being heated or cooled.
+            Cause: safety trip, lost keenect heartbeat or manual toggle.
             Keenect status: {{ states('sensor.keenect_status') }}.
-            Outdoor temp: {{ states('sensor.gw1000_outdoor_temperature') }}°F.
+            Outdoor temp: {{ states('sensor.weewx_outdoor_temperature') }}°F.

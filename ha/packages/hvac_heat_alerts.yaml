@@ -1,0 +1,248 @@
+# Phone alerts for loss of heat (2026-12-21).
+#
+# The 2026-12-21 review found that most ways of losing heat only raised a bell
+# notification inside HA. These alerts look at the outcome (rooms, relay, supply
+# air), read the raw sensors and setpoint helpers, and do not depend on keenect
+# or the climate_template entities still working.
+#
+# Each binary sensor carries its own waiting time (delay_on) and a `message`
+# attribute; one automation pushes all of them, one says when they clear, and
+# one repeats every 3 h while anything is still wrong. To add an alert, add a
+# sensor and list it in the three automations.
+#
+# Not covered: Home Assistant itself (or its internet access) being down.
+
+template:
+  - binary_sensor:
+      # Heat is wanted but the furnace relay is not on. Catches keenect disabled
+      # or crashed, ESP32 offline, broken thermostats. Waits out the 2 min
+      # short-cycle guard and the 10 min max-run cooldown. Bypass has its own alert.
+      - name: "HVAC Heat Not Running"
+        unique_id: hvac_heat_not_running
+        device_class: problem
+        delay_on: "00:15:00"
+        state: >
+          {% set ns = namespace(cold=false) %}
+          {% for z, s in [('ben', 'sensor.gw1000_temp_ch7'), ('gene', 'sensor.gw1000_temp_ch6'),
+                          ('mbr', 'sensor.gw1000_temp_ch4'), ('first_floor', 'sensor.gw1000_indoor_temperature')] %}
+            {% set t = states(s) | float(none) %}
+            {% set sp = states('input_number.' ~ z ~ '_heat_setpoint') | float(none) %}
+            {% if t is not none and sp is not none and t <= sp - 0.5 %}{% set ns.cold = true %}{% endif %}
+          {% endfor %}
+          {{ ns.cold and is_state('input_select.hvac_mode', 'HEAT')
+             and not is_state('switch.hvac_controller_heat', 'on')
+             and not is_state('switch.hvac_controller_bypass', 'on') }}
+        attributes:
+          title: "HEAT IS NOT RUNNING"
+          message: >
+            A room needs heat but the furnace has been off for 15 min.
+            keenect: {{ states('input_boolean.keenect_enabled') }} / {{ states('sensor.keenect_status') }},
+            furnace relay: {{ states('switch.hvac_controller_heat') }}.
+
+      # The outcome that matters. 90 min so that raising a setpoint does not
+      # trigger it: the first floor gains almost 3 °F per hour.
+      - name: "HVAC Room Cold"
+        unique_id: hvac_room_cold
+        device_class: problem
+        delay_on: "01:30:00"
+        state: >
+          {% set ns = namespace(cold=false) %}
+          {% for z, s in [('ben', 'sensor.gw1000_temp_ch7'), ('gene', 'sensor.gw1000_temp_ch6'),
+                          ('mbr', 'sensor.gw1000_temp_ch4'), ('first_floor', 'sensor.gw1000_indoor_temperature')] %}
+            {% set t = states(s) | float(none) %}
+            {% set sp = states('input_number.' ~ z ~ '_heat_setpoint') | float(none) %}
+            {% if t is not none and sp is not none and t <= sp - 3 %}{% set ns.cold = true %}{% endif %}
+          {% endfor %}
+          {{ ns.cold and is_state('input_select.hvac_mode', 'HEAT') }}
+        attributes:
+          title: "Room too cold"
+          message: >
+            {% set ns = namespace(l=[]) %}
+            {% for z, s, n in [('ben', 'sensor.gw1000_temp_ch7', "Ben's room"),
+                               ('gene', 'sensor.gw1000_temp_ch6', "Gene's room"),
+                               ('mbr', 'sensor.gw1000_temp_ch4', 'Master bedroom'),
+                               ('first_floor', 'sensor.gw1000_indoor_temperature', 'First floor')] %}
+              {% set t = states(s) | float(none) %}
+              {% set sp = states('input_number.' ~ z ~ '_heat_setpoint') | float(none) %}
+              {% if t is not none and sp is not none and t <= sp - 3 %}
+                {% set ns.l = ns.l + [n ~ ' ' ~ t ~ '° (set to ' ~ sp | round(0) | int ~ '°)'] %}
+              {% endif %}
+            {% endfor %}
+            At least 3° below the setpoint for 90 min: {{ ns.l | join(', ') }}.
+            Furnace relay: {{ states('switch.hvac_controller_heat') }}.
+
+      # Whatever the mode or setpoints say. The only alert that breaks through
+      # silent mode.
+      - name: "HVAC House Freezing Risk"
+        unique_id: hvac_house_freezing_risk
+        device_class: problem
+        delay_on: "00:15:00"
+        state: >
+          {{ ['sensor.gw1000_temp_ch7', 'sensor.gw1000_temp_ch6', 'sensor.gw1000_temp_ch4',
+              'sensor.gw1000_indoor_temperature']
+             | map('states') | map('float', 99) | min < 55 }}
+        attributes:
+          title: "HOUSE BELOW 55°"
+          message: >
+            Ben {{ states('sensor.gw1000_temp_ch7') }}°, Gene {{ states('sensor.gw1000_temp_ch6') }}°,
+            master {{ states('sensor.gw1000_temp_ch4') }}°, first floor {{ states('sensor.gw1000_indoor_temperature') }}°.
+            Outside {{ states('sensor.weewx_outdoor_temperature') }}°. Check the furnace now.
+
+      # Relay on, but no warm air: igniter lockout, gas off, limit switch open.
+      - name: "HVAC No Warm Air"
+        unique_id: hvac_no_warm_air
+        device_class: problem
+        delay_on: "00:12:00"
+        state: >
+          {% set s = states('sensor.hvac_controller_supply_temperature') | float(none) %}
+          {% set r = states('sensor.hvac_controller_return_temperature') | float(none) %}
+          {{ is_state('switch.hvac_controller_heat', 'on')
+             and s is not none and r is not none and s - r < 15 }}
+        attributes:
+          title: "Furnace on but no warm air"
+          message: >
+            Heat has been on for 12+ min but supply air is only
+            {{ states('sensor.hvac_controller_supply_temperature') | float(0) | round(0) | int }}°
+            (return {{ states('sensor.hvac_controller_return_temperature') | float(0) | round(0) | int }}°).
+            Check for a furnace error code, the gas, and its power switch.
+
+      - name: "HVAC Controller Offline"
+        unique_id: hvac_controller_offline
+        device_class: problem
+        delay_on: "00:10:00"
+        state: "{{ states('switch.hvac_controller_heat') in ['unavailable', 'unknown'] }}"
+        attributes:
+          title: "Furnace controller offline"
+          message: >
+            HA has not reached the ESP32 furnace controller for 10 min. If it lost power,
+            the Pearl thermostat runs the furnace
+            ({{ states('climate.first_floor_pearl') }}, {{ state_attr('climate.first_floor_pearl', 'temperature') }}°).
+
+      # Switched off and forgotten, before the rooms get cold.
+      - name: "HVAC Heating Switched Off"
+        unique_id: hvac_heating_switched_off
+        device_class: problem
+        delay_on: "00:30:00"
+        state: >
+          {{ (is_state('input_boolean.keenect_enabled', 'off') or is_state('input_select.hvac_mode', 'OFF'))
+             and states('sensor.weewx_outdoor_temperature') | float(99) < 45 }}
+        attributes:
+          title: "Heating is switched off"
+          message: >
+            It is {{ states('sensor.weewx_outdoor_temperature') }}° outside, keenect is
+            {{ states('input_boolean.keenect_enabled') }} and the mode is {{ states('input_select.hvac_mode') }}.
+
+      # 20 min: until its firmware changes, the register reboots itself after 15.
+      - name: "HVAC First Floor Register Offline"
+        unique_id: hvac_first_floor_register_offline
+        device_class: problem
+        delay_on: "00:20:00"
+        state: "{{ states('number.hvac_1st_floor_register_servo_angle') in ['unavailable', 'unknown'] }}"
+        attributes:
+          title: "First-floor register offline"
+          message: >
+            No contact for 20 min. It may be closed, so the first floor may get no heat.
+            Unplug it for 10 seconds.
+
+      # In the same MQTT payload as the room temperatures, but this one expires.
+      - name: "HVAC Room Temperatures Lost"
+        unique_id: hvac_room_temperatures_lost
+        device_class: problem
+        delay_on: "00:10:00"
+        state: "{{ states('sensor.gw1000_barometric_pressure') in ['unavailable', 'unknown'] }}"
+        attributes:
+          title: "Room temperatures lost"
+          message: >
+            No data from the GW1000 for 10 min. keenect cannot control the heat, and the
+            Pearl thermostat takes over after about 10 min.
+            Check the GW1000, its MQTT service and the broker.
+
+      - name: "HVAC Keenect Not In Control"
+        unique_id: hvac_keenect_not_in_control
+        device_class: problem
+        state: "{{ is_state_attr('sensor.keenect_status', 'heartbeat_held', true) }}"
+        attributes:
+          title: "keenect is not in control"
+          message: >
+            keenect stopped its heartbeat because it cannot control the house. The Pearl
+            thermostat takes over within about 5 min. Check the keenect log.
+
+      - name: "HVAC Vent Not Opening"
+        unique_id: hvac_vent_not_opening
+        device_class: problem
+        delay_on: "00:10:00"
+        state: "{{ is_state_attr('sensor.keenect_status', 'airflow_relief', true) }}"
+        attributes:
+          title: "A vent is not opening"
+          message: >
+            A room is calling for heat but none of its vents reports open. keenect opened
+            the other rooms' vents to protect the furnace.
+
+automation:
+  - alias: "HVAC Heat Problem Alert"
+    id: hvac_heat_problem_alert
+    mode: parallel
+    max: 20
+    trigger:
+      - platform: state
+        entity_id: &problems
+          - binary_sensor.hvac_heat_not_running
+          - binary_sensor.hvac_room_cold
+          - binary_sensor.hvac_house_freezing_risk
+          - binary_sensor.hvac_no_warm_air
+          - binary_sensor.hvac_controller_offline
+          - binary_sensor.hvac_heating_switched_off
+          - binary_sensor.hvac_first_floor_register_offline
+          - binary_sensor.hvac_room_temperatures_lost
+          - binary_sensor.hvac_keenect_not_in_control
+          - binary_sensor.hvac_vent_not_opening
+        to: "on"
+    action:
+      - service: notify.mobile_app_itelephone
+        data:
+          title: "{{ state_attr(trigger.entity_id, 'title') }}"
+          message: "{{ state_attr(trigger.entity_id, 'message') }}"
+          data:
+            tag: "{{ trigger.entity_id }}"
+            push:
+              interruption-level: >-
+                {{ 'critical' if trigger.entity_id == 'binary_sensor.hvac_house_freezing_risk' else 'time-sensitive' }}
+
+  - alias: "HVAC Heat Problem Cleared"
+    id: hvac_heat_problem_cleared
+    mode: parallel
+    max: 20
+    trigger:
+      - platform: state
+        entity_id: *problems
+        from: "on"
+        to: "off"
+    action:
+      - service: notify.mobile_app_itelephone
+        data:
+          title: "Resolved: {{ state_attr(trigger.entity_id, 'title') }}"
+          message: "Cleared at {{ now().strftime('%H:%M') }}."
+          data:
+            tag: "{{ trigger.entity_id }}"   # replaces the alert
+
+  - alias: "HVAC Heat Problem Reminder"
+    id: hvac_heat_problem_reminder
+    trigger:
+      - platform: time_pattern
+        hours: "/3"
+        minutes: 5
+    variables:
+      problems: *problems
+      active: "{{ problems | select('is_state', 'on') | list }}"
+    condition:
+      - condition: template
+        value_template: "{{ active | count > 0 }}"
+    action:
+      - service: notify.mobile_app_itelephone
+        data:
+          title: "Heating: {{ active | count }} problem(s) still open"
+          message: "{{ active | map('state_attr', 'title') | join(', ') }}"
+          data:
+            tag: "hvac_heat_reminder"
+            push:
+              interruption-level: time-sensitive

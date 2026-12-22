@@ -6,6 +6,9 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.6.24 — update_gas_price stores the all-in rate (DTE supply price plus
+delivery) instead of the supply price alone, and rejects implausible values.
+
 Version: 2.6.23 — loss-of-control fixes from the 2026-12-21 review.
 (1) Runaway heat: disabling keenect inside MIN_RUN_TIME, or while the ESP32 was
 offline, left main_state=HEATING and the 60s heartbeat kept re-asserting
@@ -3815,21 +3818,30 @@ def periodic_vent_health():
 
 
 GAS_PRICE_URL = "https://gaschoice.apps.lara.state.mi.us/Choice/CurrentOffers?areaId=2&marketId=1"
+# The site lists only DTE's gas supply price (GCR). Everything else billed per
+# CCF, from the MPSC table of 2026-11-01: distribution 0.44732 + reservation
+# 0.05000 + efficiency surcharge 0.03221. Update when DTE's rates change.
+# www.michigan.gov/mpsc/-/media/Project/Websites/mpsc/consumer/nat-gas/gasrates.pdf
+DTE_DELIVERY_PER_CCF = 0.52953
 
 @time_trigger("cron(0 6 * * 1)")  # Every Monday at 6 AM
 def update_gas_price():
-    """Fetch DTE gas price from Michigan comparison site and update helper."""
+    """Set the all-in gas rate: DTE's current supply price plus delivery.
+
+    Stored as $/therm although it is $/CCF: a CCF holds a few percent more than
+    a therm, and the bill also carries a few percent sales tax."""
     try:
         resp = task.executor(urllib.request.urlopen, GAS_PRICE_URL, None, 15)
-        html = resp.read().decode("utf-8")
+        html = task.executor(resp.read).decode("utf-8")
         match = re_mod.search(r'id="price-to-compare">\s*\$([0-9.]+)/CCF', html)
         if not match:
             log.warning("keenect: could not parse DTE gas price from comparison site")
             return
-        price = float(match.group(1))
-        if price < 0.10 or price > 5.00:
-            log.warning(f"keenect: gas price ${price} outside valid range, skipping")
+        supply = float(match.group(1))
+        if supply < 0.10 or supply > 1.50:
+            log.warning(f"keenect: gas supply price ${supply}/CCF outside valid range, skipping")
             return
+        price = round(supply + DTE_DELIVERY_PER_CCF, 3)
         current = _float("input_number.gas_rate_per_therm", 0)
         if abs(current - price) < 0.001:
             log.info(f"keenect: gas price unchanged at ${price}/CCF")
