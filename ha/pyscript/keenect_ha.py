@@ -6,6 +6,23 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.6.23 — loss-of-control fixes from the 2026-12-21 review.
+(1) Runaway heat: disabling keenect inside MIN_RUN_TIME, or while the ESP32 was
+offline, left main_state=HEATING and the 60s heartbeat kept re-asserting
+heat:true forever. Disabling now bypasses min-run, a failed shutoff is retried
+every eval, and the heartbeat never asks for heat/cool while disabled.
+(2) Failed relay pushes no longer turn keenect_enabled off (~30s of ESP32
+outage used to stop heating for good); it keeps retrying and notifies.
+(3) Heat/cool START compares the raw sensor with the setpoint instead of
+trusting the climate entity's hvac_action, and falls back to the setpoint
+input_numbers, so a broken climate_template no longer stops heating.
+(4) One missing away_/circ_optout_ helper (renamed zone) or one bad zone no
+longer crashes the whole eval. If evals do keep failing, or every room
+temperature is lost/frozen, the heartbeat stops so the ESP32 hands over to the
+backup thermostat (its 5 min watchdog, which also triggers the bypass alert).
+(5) Airflow guard: if no calling zone has a vent confirmed open, the other
+zones open to fan position. In bypass all vents open and stay open.
+
 Version: 2.6.22 — the heating/cooling runtime and cost counters (hr/hc/cr/cc)
 moved out of STATE_ENTITY into their own input_text (COST_STATE_ENTITY). The
 main blob had grown to 256-263 chars, so _save_state dropped them and the
@@ -631,6 +648,17 @@ MIN_RUN_TIME = 180          # minimum seconds HVAC must run before turning off
 SENSOR_FAIL_ALERT = 3       # consecutive None readings before alert (~45s at 15s eval)
 SENSOR_FAIL_NEUTRAL = 10    # consecutive None readings before moving vents to neutral (~2.5min)
 
+# Loss-of-control detection (2.6.23)
+EVAL_STALE_SECONDS = 180     # no completed eval for this long -> stop the heartbeat
+TEMPS_LOST_SECONDS = 300     # every zone temp missing this long -> stop the heartbeat
+AIRFLOW_GRACE_SECONDS = 60   # calling zone without a confirmed-open vent -> open the others
+BYPASS_OPEN_RETRY_SECONDS = 180  # keep re-sending "open" this long after bypass engages
+# The room sensors have no expire_after, so they keep their last value when the
+# GW1000 publisher dies. This one is in the same MQTT payload and does expire
+# (180s): "unavailable" means the room temperatures are frozen.
+GW1000_ALIVE_ENTITY = "sensor.gw1000_barometric_pressure"
+GW1000_FROZEN_SECONDS = 300
+
 # Setpoint change tracking — maps input_number to (zone, heat/cool)
 # Populated dynamically by _build_derived_maps() at startup
 _SETPOINT_MAP = {
@@ -770,6 +798,15 @@ _st = {
     "setpoint_user_pending": {},
     # Vent-health liveness (FIX 3): sensor_id -> (rounded_value, wallclock_when_last_changed)
     "sensor_liveness": {},
+    # Loss-of-control detection (2.6.23)
+    "last_eval_ok": time_mod.time(),  # last completed eval (load time = grace period)
+    "eval_crash_count": 0,      # consecutive crashed periodic evals
+    "gw_lost_since": None,      # GW1000_ALIVE_ENTITY unavailable since
+    "temps_lost_since": None,   # every zone temperature missing since
+    "heartbeat_held": False,
+    "bypass_since": None,       # ESP32 bypass engaged since
+    "airflow_bad_since": None,  # calling zones without a confirmed-open vent since
+    "airflow_relief": False,    # other zones opened because of that
 }
 
 
@@ -973,8 +1010,54 @@ def _float(entity_id, default=None):
         return default
 
 
+def _is_on(entity_id):
+    """True if the entity is "on". A missing entity counts as off: state.get
+    raises NameError on it, which used to crash every eval."""
+    try:
+        return state.get(entity_id) == "on"
+    except Exception:
+        return False
+
+
 def _enabled():
     return state.get("input_boolean.keenect_enabled") == "on"
+
+
+def _bypass_active():
+    """True while the ESP32 has handed the furnace to the backup thermostat.
+    Once bypass was seen, an unavailable switch still counts as bypass: a dead
+    ESP32 leaves the backup thermostat connected."""
+    try:
+        s = state.get("switch.hvac_controller_bypass")
+    except Exception:
+        s = None
+    if s == "on":
+        return True
+    return _st["bypass_since"] is not None and s != "off"
+
+
+def _gw1000_frozen():
+    """True when the GW1000 publisher has been silent long enough that the room
+    temperatures can no longer be trusted (see GW1000_ALIVE_ENTITY)."""
+    try:
+        s = state.get(GW1000_ALIVE_ENTITY)
+    except Exception:
+        s = None  # entity missing: cannot tell, keep trusting the sensors
+    now = time_mod.time()
+    if s != "unavailable":
+        _st["gw_lost_since"] = None
+        return False
+    if _st["gw_lost_since"] is None:
+        _st["gw_lost_since"] = now
+    return now - _st["gw_lost_since"] >= GW1000_FROZEN_SECONDS
+
+
+def _zone_temp(zone):
+    """Room temperature, or None if missing or known to be frozen."""
+    sensor = str(zone["temp_sensor"])
+    if sensor.startswith("sensor.gw1000_") and _gw1000_frozen():
+        return None
+    return _float(sensor)
 
 
 def _hvac_mode():
@@ -1024,7 +1107,7 @@ def _circ_enabled():
 
 def _zone_circ_excluded(zn):
     """Check if a zone has opted out of circulation via input_boolean."""
-    return state.get(f"input_boolean.circ_optout_{zn}") == "on"
+    return _is_on(f"input_boolean.circ_optout_{zn}")
 
 
 def _hysteresis():
@@ -1188,27 +1271,24 @@ def _hvac_push(button):
         _st["push_fail_count"] = _st.get("push_fail_count", 0) + 1
         fc = _st["push_fail_count"]
         log.error(f"keenect: ESPHome push failed for {failed} (fail count: {fc})")
-        if fc >= 5:
-            try:
-                persistent_notification.create(
-                    title="Keenect: ESPHome Push CRITICAL",
-                    message=f"{fc} consecutive HVAC push commands failed. Keenect disabled. Check ESP32 hvac-controller.local.",
-                    notification_id="keenect_push_fail")
-            except Exception:
-                pass
-            try:
-                input_boolean.turn_off(entity_id="input_boolean.keenect_enabled")
-            except Exception as e2:
-                log.error(f"keenect: failed to disable keenect: {e2}")
-        elif fc >= 3:
+        # 2.6.23: this used to turn keenect_enabled off at 5 failures, so ~30s
+        # of ESP32 outage during a heat call stopped heating until someone
+        # noticed. Retrying is harmless: nothing is sent to an offline switch.
+        if fc in (3, 20) or fc % 240 == 0:
             try:
                 persistent_notification.create(
                     title="Keenect: ESPHome Push Failures",
-                    message=f"{fc} consecutive HVAC push commands failed. Check ESP32 hvac-controller.local.",
+                    message=f"{fc} consecutive HVAC push commands failed. Keenect keeps retrying. "
+                            f"Check ESP32 hvac-controller.local.",
                     notification_id="keenect_push_fail")
             except Exception:
                 pass
         return False
+    if _st["push_fail_count"] >= 3:
+        try:
+            persistent_notification.dismiss(notification_id="keenect_push_fail")
+        except Exception:
+            pass
     _st["push_fail_count"] = 0
     return True
 
@@ -1319,7 +1399,7 @@ def _hvac_turn_on():
 
 def _hvac_turn_off(emergency=False):
     """Shut down HVAC with proper sequence.
-    emergency=True bypasses min-run check (used for sensor failure shutoff)."""
+    emergency=True bypasses min-run check (used when keenect is disabled)."""
     # Min-run protection: don't turn off too quickly after turning on
     if not emergency and _st["last_hvac_on_time"] > 0:
         run_elapsed = time_mod.time() - _st["last_hvac_on_time"]
@@ -1417,8 +1497,11 @@ def _is_warming_up():
 # ---------------------------------------------------------------------------
 # Vent control
 # ---------------------------------------------------------------------------
-def _set_vent(zone_name, level):
-    """Set vent opening for a zone (0-100)."""
+def _set_vent(zone_name, level, force=False):
+    """Set vent opening for a zone (0-100). In bypass only _open_vents_for_bypass
+    (force=True) may move vents: the backup thermostat can fire at any time."""
+    if not force and _bypass_active():
+        return
     zone = ZONES[zone_name]
     vtype = zone.get("vent_type", "light")
     mode = _hvac_mode()
@@ -1520,8 +1603,87 @@ def _close_all_vents():
         _close_zone(zn)
 
 
+def _vent_confirmed_open(vtype, vent_id):
+    """True only if the vent itself reports being open."""
+    if vtype == "cover":
+        pos = _cover_position(vent_id)
+        return pos is not None and pos > 5
+    if vtype == "number":
+        angle = _float(vent_id)
+        return angle is not None and angle > 2
+    return _is_on(vent_id)
+
+
+def _zone_confirmed_open(zn):
+    zone = ZONES[zn]
+    vtype = zone.get("vent_type", "light")
+    return any([_vent_confirmed_open(vtype, v) for v in zone["vents"]])
+
+
+def _airflow_guard(now, calling):
+    """Never let the furnace/AC run against closed vents.
+
+    If no calling zone has a vent that reports open for AIRFLOW_GRACE_SECONDS
+    (dead or stuck Keen, first-floor register offline), open the other zones to
+    their fan position. The stale-vent sweep skips closing while this is active
+    and closes them again once a calling zone's vent is confirmed open."""
+    if (not _st["hvac_on"] or not calling
+            or any([_zone_confirmed_open(zn) for zn in calling])):
+        _st["airflow_bad_since"] = None
+        if _st["airflow_relief"]:
+            _st["airflow_relief"] = False
+            log.warning("keenect: airflow guard cleared")
+            try:
+                persistent_notification.dismiss(notification_id="keenect_airflow")
+            except Exception:
+                pass
+        return
+    if _st["airflow_bad_since"] is None:
+        _st["airflow_bad_since"] = now
+        return
+    if now - _st["airflow_bad_since"] < AIRFLOW_GRACE_SECONDS:
+        return
+    if not _st["airflow_relief"]:
+        _st["airflow_relief"] = True
+        log.error(f"keenect: AIRFLOW GUARD - no open vent confirmed in calling zones {calling}, "
+                  f"opening the other zones")
+        try:
+            persistent_notification.create(
+                title="Keenect: Vent Not Opening",
+                message=f"{', '.join(calling)} is calling but no vent there reports open. "
+                        f"The other rooms' vents were opened to protect the furnace.",
+                notification_id="keenect_airflow")
+        except Exception:
+            pass
+    for zn, zone in ZONES.items():
+        if zn not in calling:
+            _set_vent(zn, zone.get("fan_vo", 30))
+
+
+def _open_vents_for_bypass(now):
+    """Open every vent when bypass engages, so the backup thermostat does not
+    heat into closed vents. Re-sent for a few minutes to vents that do not
+    report open, then left alone so they can be moved by hand."""
+    if _st["bypass_since"] is None:
+        _st["bypass_since"] = now
+        _st["vent_levels"] = {}
+        _st["hvac_off_time"] = None
+        _st["vents_closed_after_off"] = True
+        log.warning("keenect: bypass active - opening all vents")
+    if now - _st["bypass_since"] > BYPASS_OPEN_RETRY_SECONDS:
+        return
+    for zn, zone in ZONES.items():
+        vtype = zone.get("vent_type", "light")
+        for vent_id in zone["vents"]:
+            if not _vent_confirmed_open(vtype, vent_id):
+                _st["vent_levels"].pop(f"{zn}:{vent_id}", None)
+        _set_vent(zn, 100, force=True)
+
+
 def _verify_vents():
     """Check vents actually reached their target; clear cache to retry if not."""
+    if not _enabled() or _bypass_active():
+        return  # not in control: leave hand-moved vents alone
     for zn, zone in ZONES.items():
         vtype = zone.get("vent_type", "light")
         for vent_id in zone["vents"]:
@@ -1630,7 +1792,7 @@ def _eval_zone(zone_name):
     tstat = zone["thermostat"]
 
     # Read raw sensor for precise temp (avoids climate_template temp_step rounding)
-    temp = _float(zone["temp_sensor"])
+    temp = _zone_temp(zone)
     # Setpoints from climate entity attributes
     heat_sp = _get_climate_attr(tstat, "temperature")  # target temp (single-setpoint)
     cool_sp = _get_climate_attr(tstat, "target_temp_high")  # cool setpoint (heat_cool mode)
@@ -1639,6 +1801,13 @@ def _eval_zone(zone_name):
         heat_sp = target_low
     if cool_sp is None and _hvac_mode() == "COOL":
         cool_sp = heat_sp
+    # climate entity missing/unavailable (template_climate broke on two HA
+    # upgrades): use the setpoint helpers behind it, then the zone default.
+    defaults = ZONE_DEFAULTS.get(zone_name, {})
+    if heat_sp is None:
+        heat_sp = _float(f"input_number.{zone_name}_heat_setpoint", defaults.get("heat"))
+    if cool_sp is None and _hvac_mode() == "COOL":
+        cool_sp = _float(f"input_number.{zone_name}_cool_setpoint", defaults.get("cool"))
 
     if temp is None:
         return None
@@ -1647,8 +1816,7 @@ def _eval_zone(zone_name):
     cool_sp = float(cool_sp) if cool_sp is not None else None
 
     # Away mode: override setpoints with away values (wider deadband)
-    away_entity = f"input_boolean.away_{zone_name}"
-    if state.get(away_entity) == "on":
+    if _is_on(f"input_boolean.away_{zone_name}"):
         away_heat = _float("input_number.away_heat_setpoint", 55.0)
         away_cool = _float("input_number.away_cool_setpoint", 85.0)
         if heat_sp is not None:
@@ -1656,44 +1824,25 @@ def _eval_zone(zone_name):
         if cool_sp is not None:
             cool_sp = max(cool_sp, away_cool)
 
-    # Thermostat's hvac_action is the stateless start signal (temp < setpoint).
-    # In away mode, thermostat still uses normal setpoints, so we evaluate demand ourselves.
-    is_away = state.get(away_entity) == "on"
-    op_raw = _get_climate_attr(tstat, "hvac_action")
-    tstat_action = (str(op_raw) if op_raw else "idle").upper()
-
     old = _st["zone_states"].get(zone_name, "IDLE")
     mode = _hvac_mode()
     hyst = _hysteresis()
 
-    # Hybrid hysteresis:
-    #   START heating: temp < setpoint (away: pyscript evaluates; normal: thermostat says "heating")
-    #   STOP heating:  pyscript keeps heating until temp >= setpoint + hysteresis
-    #   START cooling: temp > setpoint (away: pyscript evaluates; normal: thermostat says "cooling")
-    #   STOP cooling:  pyscript keeps cooling until temp <= setpoint - hysteresis
+    # Hysteresis: START past the setpoint, STOP at setpoint +/- hyst. The START
+    # test used to be the climate entity's hvac_action, which is the same
+    # comparison made in a template: it added nothing, and no heat was possible
+    # without it (2.6.23).
     op = "IDLE"
     if mode == "HEAT" and heat_sp is not None:
         if old == "HEATING":
             op = "IDLE" if temp >= heat_sp + hyst else "HEATING"
-        elif is_away and temp < heat_sp:
-            op = "HEATING"
-        elif tstat_action == "HEATING":
+        elif temp < heat_sp:
             op = "HEATING"
     elif mode == "COOL" and cool_sp is not None:
         if old == "COOLING":
             op = "IDLE" if temp <= cool_sp - hyst else "COOLING"
-        elif is_away and temp > cool_sp:
+        elif temp > cool_sp:
             op = "COOLING"
-        elif tstat_action == "COOLING":
-            op = "COOLING"
-        elif op_raw is None and not is_away and temp > cool_sp + hyst:
-            # L5: climate_template hvac_action unavailable — raw-sensor fallback for COOL START.
-            # Uses setpoint + hysteresis (conservative) to avoid false triggers.
-            op = "COOLING"
-            log.warning(
-                f"keenect: {zone_name} COOL START via raw-sensor fallback "
-                f"(hvac_action unavailable, temp={temp:.1f} > {cool_sp + hyst:.1f})"
-            )
 
     return {"op": op, "old": old, "temp": temp, "heat_sp": heat_sp, "cool_sp": cool_sp, "hyst": hyst}
 
@@ -2021,7 +2170,7 @@ def _enforce_away_setpoints():
     away_heat = _float("input_number.away_heat_setpoint", 55.0)
     away_cool = _float("input_number.away_cool_setpoint", 85.0)
     for zn in ZONES:
-        if state.get(f"input_boolean.away_{zn}") != "on":
+        if not _is_on(f"input_boolean.away_{zn}"):
             continue
         heat_key = f"input_number.{zn}_heat_setpoint"
         cool_key = f"input_number.{zn}_cool_setpoint"
@@ -2036,19 +2185,43 @@ def _enforce_away_setpoints():
 
 
 def _eval_master():
-    if not _enabled():
-        _update_status()
-        return
+    """Run one evaluation and record that it completed. keenect_heartbeat stops
+    reporting healthy when no evaluation completes for EVAL_STALE_SECONDS."""
+    if _eval_master_pass():
+        _st["last_eval_ok"] = time_mod.time()
 
-    if state.get("switch.hvac_controller_bypass") == "on":
+
+def _eval_master_pass():
+    """One evaluation. Returns True if it completed, False if it was debounced
+    or proves nothing about health; a crash propagates to the caller."""
+    if _bypass_active():
         if _st.get("hvac_on"):
             log.warning("keenect: ESP32 bypass active — ceding control, clearing COOLING/HEATING state")
             _st["hvac_on"] = False
             _st["main_state"] = "IDLE"
             _st["warmup_start"] = None
+        _open_vents_for_bypass(time_mod.time())
         _update_status()
         _save_if_changed()
-        return
+        # If evals were crashing before bypass, this early return does not show
+        # they work again. Reporting healthy would end the bypass and put the
+        # broken loop back in charge, over and over.
+        return _st["eval_crash_count"] < 3
+
+    if _st["bypass_since"] is not None:
+        # Bypass ended: close the vents after the usual blower spin-down delay.
+        _st["bypass_since"] = None
+        log.warning("keenect: bypass ended - resuming vent control")
+        if not _circ_enabled():
+            _st["hvac_off_time"] = time_mod.time()
+            _st["vents_closed_after_off"] = False
+
+    if not _enabled():
+        if _st["hvac_on"]:
+            # The shutoff on disable failed (ESP32 offline): keep trying.
+            _hvac_turn_off(emergency=True)
+        _update_status()
+        return True
 
     now = time_mod.time()
     if now < _st["debounce_until"]:
@@ -2056,7 +2229,7 @@ def _eval_master():
         # follow-up that replays _eval_master() once the window clears.
         # See _eval_followup() docstring.
         task.create(_eval_followup)
-        return
+        return False
     _st["debounce_until"] = now + 2
 
     # FIX (2.6.9): reclamp any away-mode zone's setpoints before evaluating
@@ -2068,7 +2241,12 @@ def _eval_master():
     results = {}
     none_zones = []
     for zn in ZONES:
-        r = _eval_zone(zn)
+        try:
+            r = _eval_zone(zn)
+        except Exception as e:
+            # One bad zone must not stop the others: treat it as a dead sensor.
+            log.error(f"keenect: evaluating {zn} failed: {e}")
+            r = None
         if r is not None:
             results[zn] = r
             # Sensor OK — reset failure counter
@@ -2129,7 +2307,7 @@ def _eval_master():
             except Exception:
                 pass
             _save_if_changed()
-            return
+            return True
     else:
         # At least one zone healthy — reset the debounce counter
         if _st.get("all_none_count", 0) > 0:
@@ -2152,7 +2330,7 @@ def _eval_master():
     # path on transition (old != "IDLE"), so zones that were already IDLE when HVAC
     # activated are never closed there.  This sweep is idempotent — _close_zone is a
     # no-op when the vent is already 0.
-    if _st["hvac_on"] and demanding > 0:
+    if _st["hvac_on"] and demanding > 0 and not _st["airflow_relief"]:
         # vent_levels keys are "zone:vent_id", so match by zone prefix (a bare
         # zone-name .get() always missed — the sweep was a silent no-op).
         stale = [z for z, zst in _st["zone_states"].items()
@@ -2167,7 +2345,7 @@ def _eval_master():
     if demanding > 0:
         if mode == "OFF":
             log.info(f"keenect: {demanding} zones demanding but mode OFF")
-            return
+            return True
         if _st["recirc_active"]:
             _stop_recirc("Zone demand")
         if not _st["hvac_on"]:
@@ -2223,12 +2401,16 @@ def _eval_master():
                 else:
                     _set_vent(zn, zone.get("fan_vo", 30))
 
+    _airflow_guard(now, [zn for zn, r in results.items() if r["op"] in ("HEATING", "COOLING")])
+
     # Check delayed vent closure timer
     _check_vent_closure_timer(now)
 
     _track_cost()
     _update_status()
     _save_if_changed()
+    _st["eval_crash_count"] = 0
+    return True
 
 
 def _check_vent_closure_timer(now):
@@ -2309,7 +2491,7 @@ def _stop_recirc(reason=""):
 # Consistency check
 # ---------------------------------------------------------------------------
 def _check_consistency():
-    if not _enabled():
+    if not _enabled() or _bypass_active():
         return
     if _all_idle() and _st["hvac_on"] and not _st["recirc_active"]:
         log.warning("keenect: consistency - all idle but HVAC on, forcing off")
@@ -2349,6 +2531,8 @@ def _update_status():
             "outdoor_temp": ot,
             "cool_lockout": ot is not None and ot < _cool_lockout_temp(),
             "warmup_sensor_available": _st.get("_warmup_sensors_ok", True),
+            "airflow_relief": _st["airflow_relief"],
+            "heartbeat_held": _st["heartbeat_held"],
         })
     except Exception as e:
         log.warning(f"keenect: status update failed: {e}")
@@ -2838,7 +3022,11 @@ def on_startup():
         global ZONES, PASSIVE_ZONES, ZONE_DEFAULTS
         _populate_dropdowns()
         _restore_zone_selects()  # restore persisted dropdown values after options are populated
-        _load_zone_config()
+        try:
+            _load_zone_config()
+        except Exception as e:
+            # A missing helper must lead to the fallback below, not to no zones.
+            log.error(f"keenect: zone config load failed: {e}")
         _build_derived_maps()
         if not ZONES:
             log.warning("keenect: no zones from helpers, using hardcoded fallback")
@@ -3160,6 +3348,7 @@ def periodic_eval():
         _verify_vents()
         _eval_master()
     except Exception as e:
+        _st["eval_crash_count"] += 1
         log.error(f"keenect: periodic_eval crashed: {e}")
 
 
@@ -3210,7 +3399,9 @@ def on_enable_change(**kwargs):
             _eval_master()
         else:
             if _st["hvac_on"]:
-                _hvac_turn_off()
+                # emergency: the min-run guard would refuse, and nothing would
+                # retry once disabled. If the push fails, _eval_master retries.
+                _hvac_turn_off(emergency=True)
             if _st["recirc_active"]:
                 _stop_recirc("Disabled")
             _save_if_changed()
@@ -3991,14 +4182,57 @@ def check_anomalies():
         log.error(f"keenect: check_anomalies crashed: {e}")
 
 
+def _heartbeat_hold_reason(now):
+    """Why the ESP32 should stop trusting keenect, or None if all is well."""
+    age = now - _st["last_eval_ok"]
+    if age > EVAL_STALE_SECONDS:
+        return f"no completed evaluation for {age / 60:.0f} min"
+    if all([_zone_temp(z) is None for z in ZONES.values()]):
+        if _st["temps_lost_since"] is None:
+            _st["temps_lost_since"] = now
+        if now - _st["temps_lost_since"] >= TEMPS_LOST_SECONDS:
+            return "all room temperatures are missing or frozen"
+    else:
+        _st["temps_lost_since"] = None
+    return None
+
+
 @time_trigger("period(now, 60s)")
 def keenect_heartbeat():
-    """Publish MQTT heartbeat with HVAC state for ESPHome sync on boot."""
+    """Publish MQTT heartbeat with HVAC state for ESPHome sync on boot.
+
+    Held back when keenect cannot control the house (2.6.23): after 5 min
+    without it the ESP32 enters bypass and the backup thermostat takes over.
+    The ESP32 leaves that bypass by itself when the heartbeat returns. Never
+    held while keenect is disabled or the mode is OFF: no heat is wanted then."""
     import subprocess
+    enabled = _enabled()
+    reason = _heartbeat_hold_reason(time_mod.time())
+    if reason and enabled and _hvac_mode() in ("HEAT", "COOL"):
+        log.error(f"keenect: heartbeat held - {reason}")
+        if not _st["heartbeat_held"]:
+            _st["heartbeat_held"] = True
+            try:
+                persistent_notification.create(
+                    title="Keenect: NOT IN CONTROL",
+                    message=f"Heartbeat stopped: {reason}. The ESP32 hands over to the "
+                            f"backup thermostat within about 5 minutes.",
+                    notification_id="keenect_heartbeat_held")
+            except Exception:
+                pass
+        return
+    if _st["heartbeat_held"]:
+        _st["heartbeat_held"] = False
+        log.warning("keenect: heartbeat resumed")
+        try:
+            persistent_notification.dismiss(notification_id="keenect_heartbeat_held")
+        except Exception:
+            pass
     payload = json_mod.dumps({
-        "heat": _st.get("main_state") == "HEATING",
-        "cool": _st.get("main_state") == "COOLING",
-        "fan": _st.get("hvac_on", False) or _st.get("recirc_active", False) or _circ_enabled(),
+        # Never ask for heat/cool while disabled, whatever main_state says.
+        "heat": enabled and _st.get("main_state") == "HEATING",
+        "cool": enabled and _st.get("main_state") == "COOLING",
+        "fan": (enabled and _st.get("hvac_on", False)) or _st.get("recirc_active", False) or _circ_enabled(),
     }, separators=(',', ':'))
     try:
         mqtt.publish(topic="keenect/heartbeat", payload=payload, qos=1, retain=True)
