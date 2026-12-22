@@ -5,10 +5,6 @@ esphome:
     board_build.flash_mode: dio
     board_build.f_flash: 80000000L
     board_build.flash_size: 16MB
-  on_boot:
-    priority: -100
-    then:
-      - lambda: "id(last_heartbeat) = millis();"
 
 # ===========================================================================
 # WIRING DIAGRAM
@@ -85,7 +81,10 @@ esphome:
 #  BYPASS (changeover relays 5,6,7 de-energized -> NC position):
 #    Pearl thermostat controls furnace directly via changeover NC
 #    ESP32 control relays 1,2,3 don't matter (disconnected)
-#    Triggered by: button press, HA command, or 60-min watchdog
+#    Triggered by: toggle, HA command, boot, 5 min without a keenect heartbeat,
+#    60 min without an API client, or a safety fault
+#    Ends by itself only on a live keenect heartbeat. After a safety fault or an
+#    HA command it stays until someone turns the Bypass switch off (or a reboot).
 #
 #  FAIL-SAFE (ESP32 dead / no power):
 #    All relays de-energize -> NC -> Pearl controls furnace
@@ -117,16 +116,19 @@ wifi:
   ssid: !secret hvac_wifi_ssid
   password: !secret hvac_wifi_password
   power_save_mode: none
+  reboot_timeout: 60min  # same reasoning as api below
   ap:
     ssid: "HVAC-Controller-Fallback"
-    password: "hvacfallback"
+    password: !secret hvac_ota_password
 
 logger:
   level: INFO
 
 api:
   id: ha_api
-  reboot_timeout: 15min
+  # Recovers a hung network stack. Safe during an HA outage: the relays rest on
+  # the Pearl, and the controller boots in bypass and waits for a heartbeat.
+  reboot_timeout: 60min
   encryption:
     key: !secret hvac_api_key
   on_client_connected:
@@ -136,16 +138,8 @@ api:
     - globals.set:
         id: watchdog_tripped
         value: "false"
-    - globals.set:
-        id: last_heartbeat
-        value: !lambda "return millis();"
-    # HA connected - exit bypass (unless physical toggle overrides)
-    - lambda: |-
-        if (!id(toggle_bypass)) {
-          id(bypass_sw).turn_off();
-        } else {
-          ESP_LOGI("bypass", "API reconnected but physical toggle is in bypass - staying");
-        }
+    # Does not end bypass: a connected client does not prove keenect is running.
+    # Only a live heartbeat does (see mqtt).
   on_client_disconnected:
     - logger.log: "API client disconnected - watchdog timer active"
 
@@ -209,10 +203,22 @@ globals:
     type: bool
     restore_value: false
     initial_value: "false"
+  # true = bypass ends on the next keenect heartbeat. Starts true: boot is in bypass.
   - id: bypass_from_heartbeat
     type: bool
     restore_value: false
+    initial_value: "true"
+  # true = bypass was caused by a safety fault and stays until someone clears it
+  - id: safety_fault
+    type: bool
+    restore_value: false
     initial_value: "false"
+  # millis() of the last supply temperature reading, 0 = none yet
+  - id: supply_last_read
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  # millis() of the last heartbeat, 0 = none since boot
   - id: last_heartbeat
     type: uint32_t
     restore_value: false
@@ -223,12 +229,14 @@ globals:
 # ---------------------------------------------------------------------------
 mqtt:
   broker: !secret mqtt_broker
+  reboot_timeout: 60min  # same reasoning as api above
   discovery: false
   on_json_message:
     - topic: keenect/heartbeat
       then:
         - lambda: |-
-            id(last_heartbeat) = millis();
+            uint32_t _t = millis(); if (_t == 0) _t = 1;
+            id(last_heartbeat) = _t;
             // Sync relay state from keenect on boot or reconnect
             bool want_heat = x["heat"] | false;
             bool want_cool = x["cool"] | false;
@@ -239,9 +247,9 @@ mqtt:
             // heartbeat loss (not hardware fault or physical toggle). bypass_sw.turn_off() has
             // 200ms delays for changeover relay sequencing (async), so bypass_sw.state remains
             // true momentarily here. Relay sync will complete on the next 60s heartbeat.
-            if (id(bypass_from_heartbeat) && id(bypass_sw).state) {
-              ESP_LOGI("safety", "Keenect heartbeat restored - clearing heartbeat-induced bypass");
-              id(bypass_from_heartbeat) = false;
+            // The flag is cleared by turn_off itself, so it survives while the toggle holds bypass.
+            if (id(bypass_from_heartbeat) && id(bypass_sw).state && !id(toggle_bypass)) {
+              ESP_LOGI("safety", "Keenect heartbeat received - ending bypass");
               id(bypass_sw).turn_off();
             }
             if (id(bypass_sw).state) return;
@@ -272,13 +280,15 @@ interval:
           if (elapsed > 3600000) {  // 60 minutes
             ESP_LOGW("watchdog", "No API for 60 min - entering bypass");
             id(watchdog_tripped) = true;
+            if (!id(bypass_sw).state) id(bypass_from_heartbeat) = true;
             id(bypass_sw).turn_on();
           }
   # Low memory warning
   - interval: 30s
     then:
       - lambda: |-
-          float heap_kb = heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024.0;
+          // Internal RAM only: the 8 MB of PSRAM would hide a shortage
+          float heap_kb = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024.0;
           if (heap_kb < 15.0) {
             ESP_LOGE("memory", "CRITICAL: Free heap %.1f kB - REBOOTING!", heap_kb);
             App.safe_reboot();
@@ -292,6 +302,11 @@ interval:
     then:
       - lambda: |-
           uint32_t now = millis();
+
+          // --- Forget expired cooldowns. Left set, they block heat/cool again for up to
+          // 49.7 days once millis() wraps to 0. ---
+          if (id(heat_cooldown_until) != 0 && (int32_t)(now - id(heat_cooldown_until)) >= 0) id(heat_cooldown_until) = 0;
+          if (id(cool_cooldown_until) != 0 && (int32_t)(now - id(cool_cooldown_until)) >= 0) id(cool_cooldown_until) = 0;
 
           // --- Max-run timer: heat (4 hours) → cooldown-and-resume, no bypass ---
           if (id(heat_on_since) > 0 && now - id(heat_on_since) > 14400000) {
@@ -340,36 +355,60 @@ interval:
             id(cool_freeze_lockout) = false;
           }
 
-          // --- Supply temp high limit (160F) ---
-          if (id(heat_on_since) > 0 && id(supply_temp).has_state() && id(supply_temp).state > 160.0) {
-            ESP_LOGE("safety", "Supply temp > 160F - heat exchanger limit exceeded");
-            id(heat_sw).turn_off();
-            id(bypass_from_heartbeat) = false;  // hardware fault - do not auto-clear bypass on next heartbeat
-            id(bypass_sw).turn_on();
+          // --- Supply temp high limit: 71.1°C (160°F) on 3 checks in a row (60 s) ---
+          // Sustained, because this bypass stays until someone clears it. The highest
+          // supply seen 2026-12-01..21 was 138°F. A stale reading does not count.
+          static uint32_t supply_hot_since = 0;
+          bool supply_fresh = id(supply_last_read) != 0 && now - id(supply_last_read) < 45000;  // read every 30 s
+          if (id(heat_on_since) > 0 && supply_fresh && id(supply_temp).state > 71.1f) {
+            if (supply_hot_since == 0) {
+              supply_hot_since = (now != 0) ? now : 1;
+              ESP_LOGW("safety", "Supply %.1fC (>160F) while heating - monitoring", id(supply_temp).state);
+            } else if (now - supply_hot_since > 45000) {
+              ESP_LOGE("safety", "Supply %.1fC (>160F) for 60s - heat off + bypass", id(supply_temp).state);
+              supply_hot_since = 0;
+              id(heat_sw).turn_off();
+              id(bypass_from_heartbeat) = false;  // safety fault - a heartbeat must not end this bypass
+              id(safety_fault) = true;
+              id(bypass_sw).turn_on();
+            }
+          } else {
+            supply_hot_since = 0;
           }
 
-          // --- Supply temp low warning (< 80F after 10 min heating) ---
+          // --- Supply temp low warning (< 26.7°C / 80°F after 10 min heating) ---
           if (id(heat_on_since) > 0 && now - id(heat_on_since) > 600000
-              && id(supply_temp).has_state() && id(supply_temp).state < 80.0) {
+              && supply_fresh && id(supply_temp).state < 26.7f) {
             ESP_LOGW("safety", "Supply temp < 80F after 10min - possible igniter failure");
           }
 
-          // --- Overpressure check (delta > 10 hPa) ---
+          // --- Overpressure check (delta > 10 hPa on 3 checks in a row, 60 s) ---
+          static uint32_t overpressure_since = 0;
           if ((id(heat_on_since) > 0 || id(cool_on_since) > 0)
               && id(pressure_delta).has_state()
               && fabs(id(pressure_delta).state) > 10.0) {
-            ESP_LOGE("safety", "Overpressure detected (dP=%.1f hPa) - forcing off + bypass",
-                     id(pressure_delta).state);
-            id(heat_sw).turn_off();
-            id(cool_sw).turn_off();
-            id(bypass_from_heartbeat) = false;  // hardware fault - do not auto-clear bypass on next heartbeat
-            id(bypass_sw).turn_on();
+            if (overpressure_since == 0) {
+              overpressure_since = (now != 0) ? now : 1;
+              ESP_LOGW("safety", "Overpressure (dP=%.1f hPa) - monitoring", id(pressure_delta).state);
+            } else if (now - overpressure_since > 45000) {
+              ESP_LOGE("safety", "Overpressure for 60s (dP=%.1f hPa) - forcing off + bypass",
+                       id(pressure_delta).state);
+              overpressure_since = 0;
+              id(heat_sw).turn_off();
+              id(cool_sw).turn_off();
+              id(bypass_from_heartbeat) = false;  // safety fault - a heartbeat must not end this bypass
+              id(safety_fault) = true;
+              id(bypass_sw).turn_on();
+            }
+          } else {
+            overpressure_since = 0;
           }
 
           // --- Keenect heartbeat watchdog (5 min) ---
           // Only trip once per outage (guard !bypass_sw.state prevents re-setting bypass_from_heartbeat
           // if another fault already took bypass for a hardware reason)
-          if (id(last_heartbeat) > 0 && now - id(last_heartbeat) > 300000 && !id(bypass_sw).state) {
+          if (!id(bypass_sw).state
+              && (id(last_heartbeat) == 0 || now - id(last_heartbeat) > 300000)) {
             ESP_LOGW("safety", "No keenect heartbeat for 5min - activating bypass");
             id(bypass_from_heartbeat) = true;
             id(bypass_sw).turn_on();
@@ -433,7 +472,7 @@ switch:
     interlock_wait_time: 500ms
     on_turn_on:
       - lambda: |-
-          if (id(heat_cooldown_until) > 0 && millis() < id(heat_cooldown_until)) {
+          if (id(heat_cooldown_until) != 0 && (int32_t)(id(heat_cooldown_until) - millis()) > 0) {
             ESP_LOGW("safety", "Heat blocked: max-run cooldown active");
             id(heat_sw).turn_off();
             return;
@@ -476,7 +515,7 @@ switch:
     interlock_wait_time: 500ms
     on_turn_on:
       - lambda: |-
-          if (id(cool_cooldown_until) > 0 && millis() < id(cool_cooldown_until)) {
+          if (id(cool_cooldown_until) != 0 && (int32_t)(id(cool_cooldown_until) - millis()) > 0) {
             ESP_LOGW("safety", "Cool blocked: max-run cooldown active");
             id(cool_sw).turn_off();
             return;
@@ -585,7 +624,10 @@ switch:
     name: "Bypass"
     id: bypass_sw
     icon: "mdi:gate-open"
-    restore_mode: ALWAYS_OFF
+    # Boot in bypass: the Pearl keeps the furnace until keenect sends a heartbeat.
+    # Booting in ESP32 mode left the house without heat for 5 min per reboot
+    # whenever HA was down.
+    restore_mode: ALWAYS_ON
     optimistic: false
     turn_on_action:
       # Enter bypass: kill ESP32 control, de-energize changeover -> Pearl
@@ -611,7 +653,10 @@ switch:
             - delay: 200ms
             - switch.turn_on: changeover_g
             - output.turn_off: warning_led
-            - lambda: "id(bypass_sw).publish_state(false);"
+            - lambda: |-
+                id(bypass_from_heartbeat) = false;
+                id(safety_fault) = false;
+                id(bypass_sw).publish_state(false);
 
   - platform: restart
     name: "Restart"
@@ -653,38 +698,52 @@ binary_sensor:
     filters:
       - delayed_on: 50ms
       - delayed_off: 50ms
+    # Without this, a toggle already in bypass at boot is ignored
+    trigger_on_initial_state: true
     on_state:
       then:
         - lambda: |-
+            bool was = id(toggle_bypass);
             id(toggle_bypass) = x;
             if (x) {
               id(bypass_sw).turn_on();
-            } else {
-              if (!id(watchdog_tripped)) {
+            } else if (was) {
+              // Released by hand (not the initial "off" at boot)
+              bool alive = id(last_heartbeat) != 0 && millis() - id(last_heartbeat) <= 300000;
+              if (alive && !id(watchdog_tripped)) {
                 id(bypass_sw).turn_off();
+              } else {
+                id(bypass_from_heartbeat) = true;  // nobody in control yet: wait for keenect
               }
             }
 
   - platform: status
     name: "Status"
 
-  # L2: supply sensor fault - ON when BME280 has no valid reading
+  # L2: supply sensor fault - ON when BME280 gave no reading for 5 min. On a failed
+  # read ESPHome keeps the old value, so has_state() alone misses a dead sensor.
   - platform: template
     name: "Supply Sensor Fault"
     id: supply_sensor_fault
     device_class: problem
-    lambda: "return !id(supply_temp).has_state();"
+    lambda: "return id(supply_last_read) == 0 || millis() - id(supply_last_read) > 300000;"
+
+  - platform: template
+    name: "Safety Fault"
+    id: safety_fault_active
+    device_class: problem
+    lambda: "return id(safety_fault);"
 
   # Safety-state visibility: expose internal cooldown/lockout/watchdog globals to HA
   - platform: template
     name: "Cool Cooldown Active"
     id: cool_cooldown_active
-    lambda: "return id(cool_cooldown_until) > 0 && millis() < id(cool_cooldown_until);"
+    lambda: "return id(cool_cooldown_until) != 0 && (int32_t)(id(cool_cooldown_until) - millis()) > 0;"
 
   - platform: template
     name: "Heat Cooldown Active"
     id: heat_cooldown_active
-    lambda: "return id(heat_cooldown_until) > 0 && millis() < id(heat_cooldown_until);"
+    lambda: "return id(heat_cooldown_until) != 0 && (int32_t)(id(heat_cooldown_until) - millis()) > 0;"
 
   - platform: template
     name: "Coil Freeze Lockout"
@@ -720,6 +779,8 @@ sensor:
     temperature:
       name: "Supply Temperature"
       id: supply_temp
+      on_value:
+        - lambda: "uint32_t _t = millis(); id(supply_last_read) = (_t != 0) ? _t : 1;"
     humidity:
       name: "Supply Humidity"
       id: supply_hum
@@ -831,7 +892,7 @@ sensor:
     unit_of_measurement: "kB"
     accuracy_decimals: 1
     entity_category: diagnostic
-    lambda: 'return heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024.0;'
+    lambda: 'return heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024.0;'
     update_interval: 30s
   - platform: template
     name: "Free PSRAM"
@@ -876,7 +937,7 @@ display:
         } else {
           it.printf(0, 39, id(font1), "Bypass: OFF");
         }
-        float heap_kb = heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024.0;
+        float heap_kb = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024.0;
         if (heap_kb < 60.0) {
           it.printf(0, 52, id(font1), "!Heap:%.0fkB!", heap_kb);
         } else {

@@ -6,7 +6,9 @@ esphome:
     then:
       - number.set:
           id: servo_angle
-          value: 0
+          # Open, so the furnace has airflow if it runs while HA is down.
+          # keenect sets the real angle once connected.
+          value: 45
 
 esp32:
   board: heltec_wifi_kit_32_V3
@@ -26,13 +28,14 @@ wifi:
 
   ap:
     ssid: "HVAC-1stFloor-Fallback"
-    password: "hvacfallback"
+    password: !secret hvac_ota_password
 
 captive_portal:
 
 logger:
 
 api:
+  id: ha_api
   encryption:
     key: !secret hvac_api_key
 
@@ -61,6 +64,18 @@ globals:
 # Display cycling: full info 5s every 30s, screensaver the rest
 # ---------------------------------------------------------------------------
 interval:
+  # No client for 6 min: the furnace controller has handed over to the backup
+  # thermostat by then, which heats this floor. Open once per outage.
+  - interval: 30s
+    then:
+      - lambda: |-
+          static uint8_t missed = 0;
+          if (id(ha_api).is_connected()) {
+            missed = 0;
+          } else if (missed < 12 && ++missed == 12) {
+            ESP_LOGW("register", "No API client for 6 min - opening");
+            id(servo_angle).make_call().set_value(45).perform();
+          }
   - interval: 30s
     then:
       - globals.set:
@@ -143,7 +158,7 @@ number:
     icon: "mdi:rotate-right"
     optimistic: true
     restore_value: false
-    initial_value: 0
+    initial_value: 45
     set_action:
       - servo.write:
           id: vent_servo
