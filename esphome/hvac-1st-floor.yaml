@@ -16,6 +16,9 @@ esp32:
 wifi:
   ssid: !secret hvac_wifi_ssid
   password: !secret hvac_wifi_password
+  # ESP32 default is "light" (radio sleeps between beacons). Test 2026-12-21:
+  # pings averaged ~900 ms against ~12 ms for hvac-controller, which has it off.
+  power_save_mode: none
   manual_ip:
     static_ip: 192.168.1.63
     gateway: 192.168.1.1
