@@ -20,6 +20,7 @@ input_numbers, so a broken climate_template no longer stops heating.
 longer crashes the whole eval. If evals do keep failing, or every room
 temperature is lost/frozen, the heartbeat stops so the ESP32 hands over to the
 backup thermostat (its 5 min watchdog, which also triggers the bypass alert).
+The heartbeat is no longer retained, so an old one cannot undo that.
 (5) Airflow guard: if no calling zone has a vent confirmed open, the other
 zones open to fan position. In bypass all vents open and stay open.
 
@@ -804,6 +805,7 @@ _st = {
     "gw_lost_since": None,      # GW1000_ALIVE_ENTITY unavailable since
     "temps_lost_since": None,   # every zone temperature missing since
     "heartbeat_held": False,
+    "heartbeat_unretained": False,  # old retained heartbeat deleted from the broker
     "bypass_since": None,       # ESP32 bypass engaged since
     "airflow_bad_since": None,  # calling zones without a confirmed-open vent since
     "airflow_relief": False,    # other zones opened because of that
@@ -4234,13 +4236,22 @@ def keenect_heartbeat():
         "cool": enabled and _st.get("main_state") == "COOLING",
         "fan": (enabled and _st.get("hvac_on", False)) or _st.get("recirc_active", False) or _circ_enabled(),
     }, separators=(',', ':'))
+    # Not retained (2.6.23): the broker used to replay the last heartbeat to an
+    # ESP32 that rebooted or reconnected while HA was down or the heartbeat was
+    # held, which ended the bypass and could turn heat on with nobody in
+    # control. The ESP32 now waits up to 60s for a live one instead.
     try:
-        mqtt.publish(topic="keenect/heartbeat", payload=payload, qos=1, retain=True)
+        if not _st["heartbeat_unretained"]:
+            # Delete the copy older versions left on the broker. The ESP32
+            # ignores the empty payload (not JSON).
+            mqtt.publish(topic="keenect/heartbeat", payload="", qos=1, retain=True)
+            _st["heartbeat_unretained"] = True
+        mqtt.publish(topic="keenect/heartbeat", payload=payload, qos=1, retain=False)
     except Exception:
         try:
             task.executor(subprocess.run,
                           ["mosquitto_pub", "-h", "192.168.1.10", "-t", "keenect/heartbeat",
-                           "-m", payload, "-r", "-q", "1"],
+                           "-m", payload, "-q", "1"],
                           timeout=5)
         except Exception as e:
             log.warning(f"keenect: heartbeat publish failed: {e}")
