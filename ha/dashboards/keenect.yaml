@@ -14,7 +14,7 @@ views:
         card:
           type: markdown
           content: >
-            ## ⚠️ {{ states('sensor.keen_vents_offline') }} Keen vent(s) OFFLINE
+            ## ⚠️ {{ states('sensor.keen_vents_offline') }} Keen vent(s) not working
 
             {{ state_attr('sensor.keen_vents_offline', 'summary') | replace('\n', '  \n') }}
 

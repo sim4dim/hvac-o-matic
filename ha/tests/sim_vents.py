@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Offline simulation of keenect's Keen vent handling: fake HA, fake vents, virtual clock.
+
+    python3 ha/tests/sim_vents.py [path/to/keenect_ha.py]
+
+Runs in a few seconds and talks to nothing. Exit code 1 if a check fails.
+"""
+import ast, heapq, sys, threading, types
+from pathlib import Path
+
+SRC = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).parents[1] / "pyscript/keenect_ha.py")
+
+
+class Clock:
+    """One task runs at a time; task.sleep() hands control back to run()."""
+    def __init__(self):
+        self.now, self.q, self.n, self.back = 1_800_000_000.0, [], 0, threading.Semaphore(0)
+        self.local = threading.local()
+
+    def at(self, t, fn):
+        self.n += 1
+        heapq.heappush(self.q, (t, self.n, fn))
+
+    def spawn(self, fn, *a):
+        go = threading.Semaphore(0)
+
+        def body():
+            self.local.go = go
+            go.acquire()
+            try:
+                fn(*a)
+            finally:
+                self.back.release()
+        threading.Thread(target=body, daemon=True).start()
+        self.at(self.now, lambda: (go.release(), self.back.acquire()))
+
+    def sleep(self, d):
+        go = self.local.go
+        self.at(self.now + d, lambda: (go.release(), self.back.acquire()))
+        self.back.release()
+        go.acquire()
+
+    def run(self, seconds):
+        end = self.now + seconds
+        while self.q and self.q[0][0] <= end:
+            t, _, fn = heapq.heappop(self.q)
+            self.now = max(self.now, t)
+            fn()
+        self.now = end
+
+
+class Vent:
+    def __init__(self):
+        self.level, self.pos = 0, 0       # really / as HA shows it
+        self.reach, self.obey, self.pairing, self.obstructed = True, True, False, False
+        self.sends = []
+
+
+class Sim:
+    def __init__(self):
+        self.c, self.vents, self.permits, self.logs, self.published = Clock(), {}, [], [], {}
+        self.states, self.crashes = {}, []
+        sim = self
+
+        class State:
+            def get(self, e):
+                e = str(e)
+                if e in sim.vents:
+                    return "open" if sim.vents[e].pos else "closed"
+                if e in sim.published:
+                    return sim.published[e][0]
+                if e not in sim.states:
+                    raise NameError(e)
+                return sim.states[e]
+
+            def getattr(self, e):
+                return {"current_position": sim.vents[e].pos} if e in sim.vents else {}
+
+            def set(self, e, v, attrs=None, **k):
+                sim.published[e] = (v, attrs or {})
+
+        class Log:
+            def __getattr__(self, lvl):
+                return lambda m: (sim.logs.append((sim.c.now, lvl, m)),
+                                  sim.crashes.append(m) if "crashed" in m else None)
+
+        def set_pos(entity_id, position, blocking=False):
+            v = sim.vents[entity_id]
+            v.sends.append((sim.c.now, position))
+            if not v.reach:
+                if blocking:
+                    raise RuntimeError("ZIGBEE_DELIVERY_FAILED")
+                return
+            v.pos = position
+            if v.obey and not v.obstructed:
+                v.level = position
+
+        def permit(domain, name, duration=0, blocking=False):
+            sim.permits.append(sim.c.now)
+
+            def join():
+                for v in sim.vents.values():
+                    if v.pairing:
+                        v.pairing, v.reach = False, True
+            sim.c.at(sim.c.now + 12, join)
+
+        class Any:
+            def __getattr__(self, k):
+                return lambda *a, **kw: None
+        deco = lambda *a, **k: (lambda f: f)
+        tree = ast.parse(SRC.read_text().replace("await ", ""))
+        tree.body = [n for n in tree.body if not (
+            isinstance(n, (ast.Import, ast.ImportFrom)) and "home" in ast.unparse(n) or "zigpy" in ast.unparse(n)[:12])]
+        g = {"state": State(), "log": Log(), "hass": None,
+             "task": types.SimpleNamespace(create=self.c.spawn, sleep=self.c.sleep, unique=lambda *a, **k: None,
+                                           executor=lambda *a, **k: None),
+             "cover": types.SimpleNamespace(set_cover_position=set_pos),
+             "service": types.SimpleNamespace(call=permit),
+             "time_trigger": deco, "state_trigger": deco, "event_trigger": deco, "pyscript_compile": lambda f: f}
+        g["service"] = type("S", (), {"call": staticmethod(permit), "__call__": lambda s, *a, **k: a[0] if a and callable(a[0]) else (lambda f: f)})()
+        for n in ("switch number light input_text input_select input_boolean input_number mqtt "
+                  "persistent_notification climate homeassistant event").split():
+            g[n] = Any()
+        exec(compile(tree, str(SRC), "exec"), g)
+        self.g, self.st = g, g["_st"]
+        g["time_mod"] = types.SimpleNamespace(time=lambda: self.c.now)
+        self.dead = set()
+        self.temps = {}
+        self.enabled, self.bypass, self.mode = True, False, "HEAT"
+        zones = {}
+        for zn, ids in {"ben": ["ben"], "gene": ["gene"], "mbr": ["mbr_1", "mbr_2"]}.items():
+            vids = [f"cover.keen_{i}_zha" for i in ids]
+            for v in vids:
+                self.vents[v] = Vent()
+                b = v.split(".")[1]
+                self.states[f"sensor.{b}_temperature"] = self.states[f"sensor.{b}_pressure"] = "70"
+            zones[zn] = {"vents": vids, "vent_type": "cover", "heat_max_vo": 100, "cool_max_vo": 100,
+                         "heat_min_vo": 15, "cool_min_vo": 15, "fan_vo": 30,
+                         "health_sensors": [], "health_sensors_temp": []}
+            self.temps[zn] = "IDLE"
+        self.reports_alive = True
+
+        def eval_zone(zn):
+            if zn in self.dead:
+                return None
+            self.st["zone_states"][zn] = self.temps[zn]
+            return {"op": self.temps[zn]}
+
+        def apply(results):
+            for zn, res in results.items():
+                if res["op"] == "HEATING":
+                    g["_set_vent"](zn, 100)
+
+        def on():
+            self.st.update(hvac_on=True, main_state="HEATING", hvac_off_time=None, vents_closed_after_off=True)
+
+        def off(emergency=False):
+            self.st.update(hvac_on=False, main_state="IDLE", hvac_off_time=self.c.now, vents_closed_after_off=False)
+        nop = lambda *a, **k: None
+        g.update(ZONES=zones, _eval_zone=eval_zone, _apply_zone_vents=apply, _hvac_turn_on=on, _hvac_turn_off=off,
+                 _enabled=lambda: self.enabled, _bypass_active=lambda: self.bypass, _hvac_mode=lambda: self.mode,
+                 _circ_enabled=lambda: False, _vent_delay=lambda: 180, _hvac_push=nop, _update_status=nop,
+                 _save_if_changed=nop, _track_cost=nop, _update_eta_sensors=nop, _enforce_away_setpoints=nop,
+                 _state_report_ts=lambda e: self.c.now if self.reports_alive else self.t0)
+        self.t0 = self.c.now
+        self.has_fix = "_read_vent" in g
+        if self.has_fix:
+            def read(vid):
+                v = self.vents[vid]
+                if not v.reach:
+                    raise RuntimeError("timeout")
+                return (True, 255) if v.obstructed else (v.level > 0, round(v.level * 254 / 100))
+            g["_read_vent"] = read
+        self.every(15, "periodic_eval", 1)
+        self.every(30, "retry_vent_faults", 4)
+        self.every(600, "_poll_keen_real_status", 7)
+
+    def every(self, period, name, first):
+        fn = self.g.get(name)
+        if fn is None:
+            return
+
+        def tick():
+            self.c.at(self.c.now + period, tick)
+            self.c.spawn(fn)
+        self.c.at(self.c.now + first, tick)
+
+    def label(self, n):
+        return self.published.get(f"sensor.keenect_vent_real_{n}", ("?",))[0]
+
+    def v(self, n):
+        return self.vents[f"cover.keen_{n}_zha"]
+
+
+fails = 0
+
+
+def check(what, ok, detail=""):
+    global fails
+    fails += not ok
+    print(f"  {'ok  ' if ok else 'FAIL'} {what}{'' if ok else '  -> ' + str(detail)}")
+
+
+def scenario(fn):
+    print(fn.__doc__)
+    s = Sim()
+    try:
+        fn(s)
+    except Exception as e:
+        check("scenario ran", False, repr(e))
+    check("no crashes", not s.crashes, s.crashes[:2])
+
+
+def normal(s):
+    """1. Normal heat cycle"""
+    s.c.run(60); s.temps["gene"] = "HEATING"; s.c.run(120)
+    check("gene opened, others closed", (s.v("gene").level, s.v("ben").level) == (100, 0))
+    check("no airflow relief", not s.st["airflow_relief"])
+    s.temps["gene"] = "IDLE"; s.c.run(120)
+    check("still open during blower spin-down", s.v("gene").level == 100)
+    s.c.run(120)
+    check("closed after the delay", s.v("gene").level == 0)
+    check("one open and one close sent", len(s.v("gene").sends) == 2, s.v("gene").sends)
+    check("joining never opened", not s.permits)
+
+
+def lost_pairing(s):
+    """2. 2026-12-24: vent open, off the network, blinking green; keenect must fix it alone"""
+    s.temps["gene"] = "HEATING"; s.c.run(300)
+    v = s.v("gene"); v.reach, v.pairing = False, True
+    s.temps["gene"] = "IDLE"; s.c.run(420)
+    check("rejoined and closed without help", v.reach and v.level == 0, (v.reach, v.level))
+    check("joining opened once", len(s.permits) == 1, len(s.permits))
+    check("shown as closed again", s.label("gene") == "closed", s.label("gene"))
+
+
+def lost_dead(s):
+    """3. Vent unreachable for a day (no power), fixed by hand afterwards"""
+    s.temps["gene"] = "HEATING"; s.c.run(300)
+    v = s.v("gene"); v.reach = False
+    s.temps["gene"] = "IDLE"; s.c.run(420)
+    check("shown OFFLINE although HA has a position", s.label("gene") == "OFFLINE", s.label("gene"))
+    n0 = len(v.sends); s.c.run(86400 - 420)
+    check("joining windows limited", 1 <= len(s.permits) <= 12, len(s.permits))
+    check("retries about every 5 min, not every 15 s", 200 < len(v.sends) - n0 < 400, len(v.sends) - n0)
+    check("other vents only get the normal close", len(s.v("ben").sends) <= 1, s.v("ben").sends[:3])
+    v.reach = True; s.c.run(400)
+    check("closed once reachable", v.level == 0 and s.label("gene") == "closed", (v.level, s.label("gene")))
+
+
+def acked_not_moved(s):
+    """4. Vent acknowledges the close but does not move"""
+    s.temps["gene"] = "HEATING"; s.c.run(300)
+    v = s.v("gene"); v.obey = False
+    s.temps["gene"] = "IDLE"; s.c.run(420)
+    check("shown STUCK", s.label("gene") == "STUCK", s.label("gene"))
+    check("joining not opened (it is on the network)", not s.permits)
+    v.obey = True; s.c.run(400)
+    check("closed and cleared later", v.level == 0 and s.label("gene") == "closed", (v.level, s.label("gene")))
+
+
+def stuck_closed(s):
+    """5. Only calling room's vent acknowledges the open but stays closed: furnace needs airflow"""
+    s.c.run(30); s.v("gene").obey = False
+    s.temps["gene"] = "HEATING"; s.c.run(300)
+    check("airflow guard opened the other rooms", s.st["airflow_relief"] and s.v("ben").level == 30,
+          (s.st["airflow_relief"], s.v("ben").level))
+
+
+def obstructed(s):
+    """6. Obstructed vent (reads 255)"""
+    s.temps["gene"] = "HEATING"; s.c.run(300)
+    s.v("gene").obstructed = True
+    s.temps["gene"] = "IDLE"; s.c.run(420)
+    p = s.published.get("sensor.keenect_vent_real_gene", ("", {}))
+    check("STUCK with the reason", p[0] == "STUCK" and "obstructed" in str(p[1].get("problem")), p)
+
+
+def dead_sensors(s):
+    """7. All room sensors lost for 5 min while idle, then back"""
+    s.c.run(60); s.dead = {"ben", "gene", "mbr"}; s.c.run(300)
+    n = [len(v.sends) for v in s.vents.values()]
+    check("at most one move per vent (was a pair every 15 s)", max(n) <= 1, n)
+    s.dead = set(); s.c.run(60)
+    check("closed again after recovery", all(v.level == 0 for v in s.vents.values()))
+
+
+def one_dead_sensor(s):
+    """8. One dead sensor while another room heats"""
+    s.c.run(30); s.dead = {"ben"}; s.temps["gene"] = "HEATING"; s.c.run(600)
+    check("no flapping", len(s.v("ben").sends) <= 1, len(s.v("ben").sends))
+    check("parked at fan position", s.v("ben").level == 30, s.v("ben").level)
+
+
+def bypass(s):
+    """9. Bypass with one unreachable vent, then recovery"""
+    s.c.run(30); s.v("gene").reach = False; s.bypass = True; s.c.run(240)
+    check("reachable vents open", s.v("ben").level == 100 and s.v("mbr_1").level == 100)
+    check("unreachable one shown OFFLINE", s.label("gene") == "OFFLINE", s.label("gene"))
+    s.v("gene").reach = True; s.c.run(300)
+    check("opened once reachable", s.v("gene").level == 100, s.v("gene").level)
+    s.bypass = False; s.c.run(260)
+    check("all closed after bypass", all(v.level == 0 for v in s.vents.values()), [v.level for v in s.vents.values()])
+
+
+def silent(s):
+    """10. Idle vent drops off unnoticed; and one that is silent but still answers"""
+    s.c.run(60); s.reports_alive = False; s.t0 = s.c.now
+    s.v("gene").reach, s.v("gene").pairing = False, True
+    s.c.run(5400)
+    check("gene rejoined without any vent command", s.v("gene").reach)
+    check("answering vents not called OFFLINE", s.label("ben") == "closed", s.label("ben"))
+    check("nothing was moved", not s.v("ben").sends, s.v("ben").sends)
+
+
+def superseded(s):
+    """11. New command while the previous one is still being retried"""
+    v = s.v("gene"); v.reach = False
+    s.g["_set_vent"]("gene", 100); s.c.run(8)
+    v.reach = True; s.g["_set_vent"]("gene", 40); s.c.run(60)
+    late = [p for t, p in v.sends if p == 100]
+    check("old command not re-sent", len(late) == 1, v.sends)
+
+
+def disabled(s):
+    """12. keenect disabled: a vent it does not control must not be moved"""
+    s.temps["gene"] = "HEATING"; s.c.run(300)
+    s.v("gene").reach = False; s.temps["gene"] = "IDLE"; s.c.run(400)
+    s.enabled = False; s.c.run(5); n = len(s.v("gene").sends)
+    s.v("gene").reach = True; s.c.run(700)
+    check("no command sent", len(s.v("gene").sends) == n)
+    check("fault cleared by asking", not s.st.get("vent_fault"), s.st.get("vent_fault"))
+
+
+for f in (normal, lost_pairing, lost_dead, acked_not_moved, stuck_closed, obstructed, dead_sensors,
+          one_dead_sensor, bypass, silent, superseded, disabled):
+    scenario(f)
+print(f"\n{SRC}: {'all checks passed' if not fails else str(fails) + ' FAILED'}")
+sys.exit(bool(fails))

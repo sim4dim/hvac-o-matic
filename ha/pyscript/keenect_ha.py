@@ -6,6 +6,22 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.6.25 — vent commands are verified (2026-12-24: Gene stayed open and
+off the mesh while HA showed "closed").
+(1) ZHA updates current_position as soon as a vent acknowledges a command, so it
+does not prove the vent moved, and a failed delivery was never seen at all
+(service calls do not block by default). Every cover command now runs in its own
+task (_deliver_vent): send, wait, read the level back from the vent, retry.
+(2) A vent that keeps failing is a fault: it no longer counts as open for the
+airflow guard, and sensor.keenect_vent_real_<x> shows OFFLINE (no contact) or
+STUCK (answers but is in the wrong position), which drives the phone alerts.
+(3) Auto-rejoin: a Keen that lost its network waits in pairing mode (blinking
+green), so keenect opens ZHA joining for a short, limited window and then
+re-sends the position. A vent silent for 60 min is asked directly first.
+(4) While a room sensor was dead, "park at fan position" and "close idle vents"
+undid each other every 15s (14 open/close pairs per Keen in the 2026-12-24 MQTT
+outage). Zones parked for a dead sensor are now left alone until it returns.
+
 Version: 2.6.24 — update_gas_price stores the all-in rate (DTE supply price plus
 delivery) instead of the supply price alone, and rejects implausible values.
 
@@ -256,6 +272,10 @@ import time as time_mod
 import re as re_mod
 import urllib.request
 import urllib.parse
+
+from homeassistant.components.zha.helpers import get_zha_gateway as _zha_gateway
+from homeassistant.helpers import entity_registry as _entity_registry
+from zigpy.types import EUI64 as _EUI64
 
 # ---------------------------------------------------------------------------
 # Zone configuration — hardcoded fallback (Phase 1)
@@ -743,6 +763,19 @@ KEEN_REAL_STATUS_STALE_SECONDS = 3600
 KEEN_REAL_STATUS_MISMATCH_POINTS = 10    # commanded vs. last-reported level delta
 KEEN_REAL_STATUS_MISMATCH_SECONDS = 300  # how long a mismatch must persist before flagging
 
+# Vent command verification and auto-rejoin (2.6.25)
+VENT_SETTLE_SECONDS = 6         # command acknowledged -> read the level back
+VENT_RETRY_DELAYS = [5, 20]     # waits before the 2nd and 3rd try of a command
+VENT_BUSY_MAX_SECONDS = 180     # a delivery older than this no longer blocks a new one
+VENT_FAULT_RETRY_EARLY = 60     # retry interval in the first 5 min of a fault
+VENT_FAULT_RETRY_SECONDS = 300  # and after that
+REJOIN_WINDOW_SECONDS = 120     # how long ZHA accepts joins, each time
+REJOIN_RETRY_SECONDS = 30       # retry interval while a window is open
+# Waits between the windows for one fault. Any Zigbee device nearby can join
+# while one is open, so they are short, spaced out and capped per day.
+REJOIN_BACKOFF = [600, 1800, 3600, 10800, 21600]
+REJOIN_MAX_PER_DAY = 12
+
 # Keys persisted via input_text (survive HA restarts)
 _PERSIST_KEYS = [
     "main_state", "hvac_on", "recirc_active", "zone_states",
@@ -812,6 +845,12 @@ _st = {
     "bypass_since": None,       # ESP32 bypass engaged since
     "airflow_bad_since": None,  # calling zones without a confirmed-open vent since
     "airflow_relief": False,    # other zones opened because of that
+    # Vent command verification (2.6.25), all keyed by vent entity id
+    "vent_gen": {},             # number of the newest command; older deliveries stop
+    "vent_busy": {},            # delivery in progress since
+    "vent_fault": {},           # vents that do not obey, see _vent_failed()
+    "vent_ok_at": {},           # last time the vent itself answered a read
+    "rejoin_opened": [],        # times ZHA joining was opened
 }
 
 
@@ -1524,8 +1563,9 @@ def _set_vent(zone_name, level, force=False):
         # -99 when unknown, so a first-ever call still sends either way.
         # _verify_vents()/_check_vent_health() correct real drift despite this
         # cache: _verify_vents() deletes the cache entry before re-calling
-        # _set_vent(), and _check_vent_health() re-sends via light.turn_on/off
-        # directly, bypassing _set_vent() (and this cache) entirely.
+        # _set_vent(), and _check_vent_health() calls _command_vent() directly,
+        # bypassing _set_vent() (and this cache) entirely. A command that fails
+        # keeps its cache entry: retry_vent_faults() re-sends it.
         if level > 0 and abs(current - level) <= 4:
             continue
         if level == 0 and current == 0:
@@ -1540,19 +1580,175 @@ def _set_vent(zone_name, level, force=False):
 
 
 def _command_vent(vtype, vent_id, level):
-    """Send one vent command. Raises on failure; callers own the try/except."""
+    """Send one vent command. Raises on failure; callers own the try/except.
+    Cover vents are sent, checked and retried in the background instead."""
     if vtype == "number":
         # ESPHome servo via native HA number entity
         number.set_value(entity_id=vent_id, value=level)
     elif vtype == "cover":
-        # Keen vents on ZHA. position 0 closes (device OnOff=off, Level=0).
-        cover.set_cover_position(entity_id=vent_id, position=level)
+        _start_delivery(vent_id, level)
     elif vtype == "light":
         # Keen vents via Hubitat (light entities)
         if level == 0:
             light.turn_off(entity_id=vent_id)
         else:
             light.turn_on(entity_id=vent_id, brightness_pct=level)
+
+
+def _read_vent(vent_id):
+    """(is_on, raw level 0-255) read from the Keen itself, not from HA's cached
+    state. Raises if the vent does not answer. The explicit awaits are needed
+    for native coroutines (see _history_series)."""
+    entry = _entity_registry.async_get(hass).async_get(vent_id)
+    ieee = _EUI64.convert(entry.unique_id[:23])  # "<ieee>-<endpoint>"
+    device = _zha_gateway(hass).devices[ieee]
+    level_cluster = device.async_get_cluster(1, 8, cluster_type="in")
+    res = await level_cluster.read_attributes([0], allow_cache=False, only_cache=False)
+    raw = res[0].get(0)
+    onoff_cluster = device.async_get_cluster(1, 6, cluster_type="in")
+    res = await onoff_cluster.read_attributes([0], allow_cache=False, only_cache=False)
+    is_on = res[0].get(0)
+    if raw is None or is_on is None:
+        raise RuntimeError("empty answer")
+    return bool(is_on), int(raw)
+
+
+def _vent_busy(vent_id):
+    since = _st["vent_busy"].get(vent_id)
+    return since is not None and time_mod.time() - since < VENT_BUSY_MAX_SECONDS
+
+
+def _start_delivery(vent_id, level, delays=None):
+    """Deliver a cover command in the background. A newer command for the same
+    vent makes any older delivery stop."""
+    gen = _st["vent_gen"].get(vent_id, 0) + 1
+    _st["vent_gen"][vent_id] = gen
+    _st["vent_busy"][vent_id] = time_mod.time()
+    task.create(_deliver_vent, vent_id, level, gen,
+                VENT_RETRY_DELAYS if delays is None else delays)
+
+
+def _deliver_vent(vent_id, level, gen, delays):
+    try:
+        _deliver_vent_tries(vent_id, level, gen, delays)
+    except Exception as e:
+        log.error(f"keenect: delivery to {vent_id} crashed: {e!r}")
+    if _st["vent_gen"].get(vent_id) == gen:
+        _st["vent_busy"].pop(vent_id, None)
+
+
+def _deliver_vent_tries(vent_id, level, gen, delays):
+    problem = None
+    for delay in [0] + delays:
+        if delay:
+            task.sleep(delay)
+        if _st["vent_gen"].get(vent_id) != gen:
+            return
+        problem = _try_vent(vent_id, level)
+        if _st["vent_gen"].get(vent_id) != gen:
+            return
+        if problem is None:
+            _vent_ok(vent_id)
+            return
+        log.warning(f"keenect: {vent_id} -> {level} failed: {problem[1]}")
+    _vent_failed(vent_id, level, problem)
+
+
+def _try_vent(vent_id, level):
+    """Send one command and check it at the vent. None if it worked, else
+    (kind, text); kind is "lost" (no contact) or "stuck" (answers, wrong position)."""
+    try:
+        # position 0 closes (device OnOff=off, Level=0)
+        cover.set_cover_position(entity_id=vent_id, position=level, blocking=True)
+    except Exception as e:
+        return ("lost", f"command not delivered ({e})")
+    task.sleep(VENT_SETTLE_SECONDS)
+    try:
+        is_on, raw = _read_vent(vent_id)
+    except Exception as e:
+        return ("lost", f"no answer from the vent ({e})")
+    if raw == 255:
+        # Keen's obstruction code; a vent that is fully open reports 254.
+        return ("stuck", "obstructed, needs a power cycle")
+    pct = round(raw * 100 / 254) if is_on else 0
+    if abs(pct - level) > 10:
+        return ("stuck", f"reports {pct}% instead of {level}%")
+    return None
+
+
+def _probe_vent(vent_id):
+    """Ask a vent for its level without moving it."""
+    _st["vent_busy"][vent_id] = time_mod.time()
+    try:
+        _read_vent(vent_id)
+        _vent_ok(vent_id)
+    except Exception as e:
+        _vent_failed(vent_id, None, ("lost", f"no answer from the vent ({e})"))
+    _st["vent_busy"].pop(vent_id, None)
+
+
+def _vent_ok(vent_id):
+    _st["vent_ok_at"][vent_id] = time_mod.time()
+    fault = _st["vent_fault"].pop(vent_id, None)
+    if fault is not None:
+        mins = (time_mod.time() - fault["since"]) / 60
+        log.warning(f"keenect: {vent_id} works again after {mins:.0f} min ({fault['text']})")
+        _poll_keen_real_status()
+
+
+def _vent_failed(vent_id, level, problem):
+    """Record a vent that does not obey. retry_vent_faults() keeps trying."""
+    now = time_mod.time()
+    fault = _st["vent_fault"].get(vent_id)
+    if fault is None:
+        fault = {"since": now, "level": level, "windows": 0, "next_window": now, "window_until": 0}
+        _st["vent_fault"][vent_id] = fault
+        log.error(f"keenect: VENT FAULT {vent_id}: {problem[1]}")
+    if level is not None:
+        fault["level"] = level
+    fault["kind"] = problem[0]
+    fault["text"] = problem[1]
+    if fault["kind"] == "lost":
+        _open_rejoin_window(vent_id, fault, now)
+    if now < fault["window_until"]:
+        wait = REJOIN_RETRY_SECONDS
+    elif now - fault["since"] < 300:
+        wait = VENT_FAULT_RETRY_EARLY
+    else:
+        wait = VENT_FAULT_RETRY_SECONDS
+    fault["next_retry"] = now + wait
+    _poll_keen_real_status()
+
+
+def _open_rejoin_window(vent_id, fault, now):
+    """Let a Keen that lost the network (blinking green) join again."""
+    recent = [t for t in _st["rejoin_opened"] if now - t < 86400]
+    _st["rejoin_opened"] = recent
+    if now < fault["next_window"] or len(recent) >= REJOIN_MAX_PER_DAY:
+        return
+    try:
+        service.call("zha", "permit", duration=REJOIN_WINDOW_SECONDS, blocking=True)
+    except Exception as e:
+        log.warning(f"keenect: could not open Zigbee joining: {e}")
+        return
+    recent.append(now)
+    wait = REJOIN_BACKOFF[min(fault["windows"], len(REJOIN_BACKOFF) - 1)]
+    fault["windows"] += 1
+    fault["next_window"] = now + wait
+    fault["window_until"] = now + REJOIN_WINDOW_SECONDS
+    log.warning(f"keenect: Zigbee joining open for {REJOIN_WINDOW_SECONDS}s so {vent_id} can rejoin")
+
+
+def _retry_vent_faults():
+    now = time_mod.time()
+    for vent_id in list(_st["vent_fault"].keys()):
+        fault = _st["vent_fault"][vent_id]
+        if _vent_busy(vent_id) or now < fault["next_retry"]:
+            continue
+        if fault["level"] is not None and (_enabled() or _bypass_active()):
+            _start_delivery(vent_id, fault["level"], [])
+        else:
+            task.create(_probe_vent, vent_id)  # not in control: do not move it
 
 
 def _cover_position(vent_id):
@@ -1611,6 +1807,8 @@ def _close_all_vents():
 def _vent_confirmed_open(vtype, vent_id):
     """True only if the vent itself reports being open."""
     if vtype == "cover":
+        if vent_id in _st["vent_fault"]:
+            return False  # current_position cannot be trusted
         pos = _cover_position(vent_id)
         return pos is not None and pos > 5
     if vtype == "number":
@@ -1680,7 +1878,8 @@ def _open_vents_for_bypass(now):
     for zn, zone in ZONES.items():
         vtype = zone.get("vent_type", "light")
         for vent_id in zone["vents"]:
-            if not _vent_confirmed_open(vtype, vent_id):
+            if (not _vent_confirmed_open(vtype, vent_id) and not _vent_busy(vent_id)
+                    and vent_id not in _st["vent_fault"]):
                 _st["vent_levels"].pop(f"{zn}:{vent_id}", None)
         _set_vent(zn, 100, force=True)
 
@@ -1717,6 +1916,8 @@ def _verify_vents():
                         log.warning(f"keenect: vent {vent_id} reconnected open during IDLE, forcing close")
                         _set_vent(zn, 0)
                 elif vtype == "cover":
+                    if _vent_busy(vent_id) or vent_id in _st["vent_fault"]:
+                        continue  # being delivered or retried already
                     pos = _cover_position(vent_id)
                     if pos is not None and abs(pos - target) <= 10:
                         continue  # close enough
@@ -2327,6 +2528,10 @@ def _eval_master_pass():
     _apply_zone_vents(results)
     _update_eta_sensors(results)
 
+    # Zones parked at fan position for a dead sensor. Closing them below would
+    # only make the next eval open them again, every 15s (2.6.25).
+    parked = [z for z in none_zones if _st["sensor_fail_count"].get(z, 0) >= SENSOR_FAIL_NEUTRAL]
+
     demanding = sum([1 for r in results.values() if r["op"] in ("HEATING", "COOLING")])
     mode = _hvac_mode()
 
@@ -2339,7 +2544,7 @@ def _eval_master_pass():
         # vent_levels keys are "zone:vent_id", so match by zone prefix (a bare
         # zone-name .get() always missed — the sweep was a silent no-op).
         stale = [z for z, zst in _st["zone_states"].items()
-                 if zst in ("IDLE", "OFF", "")
+                 if zst in ("IDLE", "OFF", "") and z not in parked
                  and len([1 for k, v in _st["vent_levels"].items()
                           if k.startswith(z + ":") and v > 0]) > 0]
         if stale:
@@ -2374,9 +2579,12 @@ def _eval_master_pass():
             open_vents = [k for k, v in _st["vent_levels"].items() if v > 0]
             # 2.6.16: also physically-open cover vents keenect never commanded
             open_vents += _uncached_open_covers()
-            if open_vents:
+            to_close = [z for z in ZONES if z not in parked
+                        and any([k.startswith(z + ":") for k in open_vents])]
+            if to_close:
                 log.info(f"keenect: idle reconciliation - closing vents left open: {open_vents}")
-                _close_all_vents()
+                for z in to_close:
+                    _close_zone(z)
                 _st["vents_closed_after_off"] = True
         elif (not _st["hvac_on"] and not _st["recirc_active"]
               and _st.get("sensor_fail_parked") and not none_zones):
@@ -2895,6 +3103,17 @@ def _publish_keen_real_sensor(zn, vent_id, vent_label, entry, now_ts):
         silent_minutes = (now_ts - last_report_ts) / 60.0
         offline = (now_ts - last_report_ts) > KEEN_REAL_STATUS_STALE_SECONDS
 
+    # 2.6.25: a vent that fails its commands is a problem even while it reports.
+    fault = _st["vent_fault"].get(vent_id)
+    problem = None
+    if fault is not None:
+        problem = fault["text"]
+        if fault["kind"] == "lost":
+            offline = True
+            last_level = None  # HA's value is the last acknowledged command
+    elif offline:
+        problem = "no reports from the vent"
+
     commanded = _st["vent_levels"].get(f"{zn}:{vent_id}")
     mismatch_since = _st.setdefault("keen_mismatch_since", {})
     mismatch = False
@@ -2905,12 +3124,18 @@ def _publish_keen_real_sensor(zn, vent_id, vent_label, entry, now_ts):
     else:
         mismatch_since.pop(vent_id, None)
 
-    label = "OFFLINE" if offline else _keen_real_state_label(last_level)
+    if offline:
+        label = "OFFLINE"
+    elif fault is not None:
+        label = "STUCK"
+    else:
+        label = _keen_real_state_label(last_level)
     sensor_id = f"sensor.keenect_vent_real_{_vent_suffix(vent_id)}"
     try:
         state.set(sensor_id, label, {
             "friendly_name": f"Keenect {zn.replace('_', ' ').title()} {vent_label} (actual)",
-            "icon": "mdi:help-network" if offline else "mdi:air-filter",
+            "icon": "mdi:help-network" if problem else "mdi:air-filter",
+            "problem": problem,
             "reported_level": last_level,
             "reported_at": dt_mod.datetime.fromtimestamp(last_level_ts).isoformat() if last_level_ts else None,
             "last_device_report": dt_mod.datetime.fromtimestamp(last_report_ts).isoformat() if last_report_ts else None,
@@ -2941,6 +3166,10 @@ def _poll_keen_real_status():
             vent_label = f"Vent {i + 1}" if len(vents) > 1 else "Vent"
             entry = _cover_real_entry(vent_id, now_ts)
             _publish_keen_real_sensor(zn, vent_id, vent_label, entry, now_ts)
+            last = entry["last_report_ts"]
+            if ((last is None or now_ts - last > KEEN_REAL_STATUS_STALE_SECONDS)
+                    and vent_id not in _st["vent_fault"] and not _vent_busy(vent_id)):
+                task.create(_probe_vent, vent_id)  # silent: ask it directly
             _dismiss_vent_problem_if_healthy(vent_id, entry, now_ts)
 
 
@@ -2990,6 +3219,9 @@ def _cover_real_entry(vent_id, now_ts):
             ts = _state_report_ts(sid)
             if ts is not None and (last_report_ts is None or ts > last_report_ts):
                 last_report_ts = ts
+        ok_at = _st["vent_ok_at"].get(vent_id)  # it answered a direct read
+        if ok_at is not None and (last_report_ts is None or ok_at > last_report_ts):
+            last_report_ts = ok_at
     entry = {
         "last_report_ts": last_report_ts,
         "last_level": float(pos) if pos is not None else None,
@@ -3004,7 +3236,8 @@ def _dismiss_vent_problem_if_healthy(vent_id, entry, now_ts):
     """Clears a leftover keenect_vent_problem_keen_<x> notification (e.g. the Hubitat-
     era "Vent Offline" for Ben/Gene) once the vent is reporting."""
     ts = entry.get("last_report_ts")
-    if ts is None or now_ts - ts > KEEN_REAL_STATUS_STALE_SECONDS:
+    if (ts is None or now_ts - ts > KEEN_REAL_STATUS_STALE_SECONDS
+            or vent_id in _st["vent_fault"]):
         return
     try:
         persistent_notification.dismiss(
@@ -3815,6 +4048,15 @@ def periodic_vent_health():
         _poll_keen_real_status()
     except Exception as e:
         log.error(f"keenect: real-status poll crashed: {e}")
+
+
+@time_trigger("period(now, 30s)")
+def retry_vent_faults():
+    """Re-send the wanted position to vents that failed (2.6.25)."""
+    try:
+        _retry_vent_faults()
+    except Exception as e:
+        log.error(f"keenect: retry_vent_faults crashed: {e}")
 
 
 GAS_PRICE_URL = "https://gaschoice.apps.lara.state.mi.us/Choice/CurrentOffers?areaId=2&marketId=1"

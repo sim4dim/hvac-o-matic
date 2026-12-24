@@ -13,6 +13,10 @@
 #   - reminder at 08:00 and 19:00 while any vent is still offline
 #   - push if the monitor itself stops (pyscript crashed/not loaded), since
 #     then the vent sensors go quiet and nothing else above can fire
+# Since v2.6.25 keenect also checks every command at the vent: OFFLINE can mean
+# "commands do not arrive", and STUCK means it answers but is in the wrong
+# position (attribute `problem` says why). keenect opens Zigbee joining by
+# itself for a lost vent, so the push waits 3 min to give that a chance.
 # Plain YAML on purpose: it only reads the sensors, so a broken keenect
 # reload can't silence the alerts, only trigger the monitor-stale one.
 
@@ -24,7 +28,7 @@ template:
         state: >
           {{ states.sensor
              | selectattr('entity_id', 'search', '^sensor\.keenect_vent_real_')
-             | selectattr('state', 'eq', 'OFFLINE') | list | count }}
+             | selectattr('state', 'in', ['OFFLINE', 'STUCK']) | list | count }}
         attributes:
           summary: >
             {% set names = {'ben': "Ben's room", 'gene': "Gene's room",
@@ -32,13 +36,13 @@ template:
             {% set ns = namespace(lines=[]) %}
             {% for s in states.sensor
                  | selectattr('entity_id', 'search', '^sensor\.keenect_vent_real_')
-                 | selectattr('state', 'eq', 'OFFLINE') %}
+                 | selectattr('state', 'in', ['OFFLINE', 'STUCK']) %}
               {% set sfx = s.entity_id.replace('sensor.keenect_vent_real_', '') %}
               {% set m = s.attributes.silent_minutes | float(0) %}
               {% set dur = ((m / 1440) | round(1) ~ ' days') if m >= 1440 else ((m / 60) | round(1) ~ ' h') %}
               {% set lvl = s.attributes.reported_level %}
-              {% set ns.lines = ns.lines + [names.get(sfx, sfx) ~ ': silent ' ~ dur
-                  ~ ', stuck at ' ~ (lvl | int(0) ~ '%' if lvl is not none else 'unknown position')] %}
+              {% set ns.lines = ns.lines + [names.get(sfx, sfx) ~ ': '
+                  ~ (s.attributes.problem or 'offline') ~ ', last contact ' ~ dur ~ ' ago, at ' ~ (lvl | int(0) ~ '%' if lvl is not none else 'unknown position')] %}
             {% endfor %}
             {{ ns.lines | join('\n') }}
 
@@ -67,7 +71,8 @@ automation:
           - sensor.keenect_vent_real_gene
           - sensor.keenect_vent_real_mbr_1
           - sensor.keenect_vent_real_mbr_2
-        to: "OFFLINE"
+        to: ["OFFLINE", "STUCK"]
+        for: "00:03:00"
     condition:
       # Skip the entity being (re)created after an HA restart; the reminder
       # below picks up anything still offline.
@@ -94,12 +99,14 @@ automation:
     action:
       - service: notify.mobile_app_itelephone
         data:
-          title: "Keen vent OFFLINE: {{ vent_name }}"
+          title: "Keen vent {{ trigger.to_state.state }}: {{ vent_name }}"
           message: >
-            No Zigbee report since {{ last_seen }}. Physically stuck at
-            {{ (lvl | int(0) ~ '%') if lvl is not none else 'an unknown position' }}
-            (keenect wants {{ cmd if cmd is not none else '?' }}%).
-            Check its power and the nearest Zigbee repeater, then re-pair in HA if needed.
+            {{ state_attr(trigger.entity_id, 'problem') or 'No reports' }}.
+            Last contact {{ last_seen }}, position
+            {{ (lvl | int(0) ~ '%') if lvl is number else 'unknown' }}
+            (keenect wants {{ cmd if cmd is number else '?' }}%).
+            Unplug the vent for 10 seconds. If it then blinks green, keenect lets it
+            rejoin by itself, within about 10 minutes at first and more slowly later.
           data:
             tag: "keen_vent_{{ sfx }}"
             url: "{{ device_url }}"
@@ -120,12 +127,13 @@ automation:
           - sensor.keenect_vent_real_gene
           - sensor.keenect_vent_real_mbr_1
           - sensor.keenect_vent_real_mbr_2
-        from: "OFFLINE"
+        from: ["OFFLINE", "STUCK"]
     condition:
       - condition: template
         value_template: >
           {{ trigger.to_state is not none
-             and trigger.to_state.state not in ['OFFLINE', 'unknown', 'unavailable'] }}
+             and trigger.to_state.state not in ['OFFLINE', 'STUCK', 'unknown', 'unavailable']
+             and (trigger.to_state.last_changed - trigger.from_state.last_changed).total_seconds() > 180 }}
     variables: *vent_vars
     action:
       - service: notify.mobile_app_itelephone
@@ -149,10 +157,10 @@ automation:
     action:
       - service: notify.mobile_app_itelephone
         data:
-          title: "{{ states('sensor.keen_vents_offline') }} Keen vent(s) still OFFLINE"
+          title: "{{ states('sensor.keen_vents_offline') }} Keen vent(s) still not working"
           message: >
             {{ state_attr('sensor.keen_vents_offline', 'summary') }}
-            Check power and the nearest repeater, then re-pair in HA (ZHA).
+            Unplug it for 10 seconds, or re-pair it in HA (ZHA).
           data:
             tag: "keen_vents_reminder"
             url: "/config/zha/dashboard"
