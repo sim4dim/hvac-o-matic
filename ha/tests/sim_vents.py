@@ -61,6 +61,7 @@ class Sim:
         self.c, self.vents, self.permits, self.logs, self.published = Clock(), {}, [], [], {}
         self.states, self.crashes = {}, []
         self.phone, self.open_until, self.devices, self.strangers = [], 0, ["radio"], []
+        self.permit_error, self.phone_errors = "", 0
         sim = self
 
         class State:
@@ -101,11 +102,17 @@ class Sim:
 
         def permit(domain, name, duration=0, blocking=False, **k):
             if domain == "notify":
+                if sim.phone_errors:
+                    sim.phone_errors -= 1
+                    raise RuntimeError("push failed")
                 sim.phone.append(k["message"])
                 return
-            sim.open_until = sim.c.now + duration
             if not duration:
+                if sim.permit_error == "open+close":
+                    raise RuntimeError("timeout")
+                sim.open_until = sim.c.now
                 return
+            sim.open_until = sim.c.now + duration
             sim.permits.append(sim.c.now)
 
             def join():
@@ -117,6 +124,8 @@ class Sim:
                 sim.devices += sim.strangers
                 sim.strangers = []
             sim.c.at(sim.c.now + 12, join)
+            if sim.permit_error:
+                raise RuntimeError("timeout")
 
         class Any:
             def __getattr__(self, k):
@@ -403,9 +412,41 @@ def limit_survives_restart(s):
     check("opens again once the old ones expire", len(s.permits) > 12, len(s.permits))
 
 
+def permit_error(s):
+    """17. The open call reports an error although joining was opened"""
+    s.permit_error = "open"
+    s.temps["gene"] = "HEATING"; s.c.run(300)
+    s.v("gene").reach = False
+    s.temps["gene"] = "IDLE"
+    while not s.permits:
+        s.c.run(5)
+    check("joining closed again at once", s.open_until <= s.c.now, s.open_until - s.c.now)
+    s.c.run(86000)
+    check("still counted: at most 12 in 24 h", len(s.permits) <= 12, len(s.permits))
+
+
+def permit_error_open(s):
+    """18. The same, and closing fails too: joining stays open, so it must be watched"""
+    s.permit_error = "open+close"; s.strangers = ["aa:bb:cc:dd:ee:ff:00:11"]
+    s.temps["gene"] = "HEATING"; s.c.run(300)
+    s.v("gene").reach = False
+    s.temps["gene"] = "IDLE"; s.c.run(900)
+    check("phone alert for the unknown device", len(s.phone) == 1, s.phone)
+
+
+def phone_error(s):
+    """19. Two unknown devices join and the first phone alerts fail"""
+    s.phone_errors = 3; s.strangers = ["aa:bb:cc:dd:ee:ff:00:11", "aa:bb:cc:dd:ee:ff:00:22"]
+    s.temps["gene"] = "HEATING"; s.c.run(300)
+    s.v("gene").reach, s.v("gene").pairing = False, True
+    s.temps["gene"] = "IDLE"; s.c.run(1800)
+    check("each device alerted exactly once", sorted(m[21:23] for m in s.phone) == ["11", "22"], s.phone)
+
+
 for f in (normal, lost_pairing, lost_dead, acked_not_moved, stuck_closed, obstructed, dead_sensors,
           one_dead_sensor, bypass, silent, superseded, disabled,
-          closes_early, stranger, rejoin_vent_new, limit_survives_restart):
+          closes_early, stranger, rejoin_vent_new, limit_survives_restart,
+          permit_error, permit_error_open, phone_error):
     scenario(f)
 print(f"\n{SRC}: {'all checks passed' if not fails else str(fails) + ' FAILED'}")
 sys.exit(bool(fails))

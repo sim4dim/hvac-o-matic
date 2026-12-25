@@ -6,6 +6,11 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.6.27 — joining windows fail safe.
+(1) A window is counted and watched before joining is opened, so an open call that
+reports an error after taking effect is not missed; joining is then closed again.
+(2) An unknown-device alert that could not be sent is retried for a day.
+
 Version: 2.6.26 — tighter Zigbee joining windows for auto-rejoin.
 (1) Joining is closed as soon as the lost vent answers, not after the full window.
 (2) Any other new Zigbee device that shows up during a window, or in the 2 min
@@ -782,6 +787,7 @@ REJOIN_RETRY_SECONDS = 30       # retry interval while a window is open
 REJOIN_BACKOFF = [600, 1800, 3600, 10800, 21600]
 REJOIN_MAX_PER_DAY = 12
 REJOIN_WATCH_SECONDS = 120      # keep looking for unknown devices after a window
+REJOIN_ALERT_RETRY_SECONDS = 300  # an unknown-device alert that could not be sent
 REJOIN_STATE_ENTITY = "pyscript.keenect_rejoin_windows"  # window times, kept over restarts
 
 # Keys persisted via input_text (survive HA restarts)
@@ -861,6 +867,7 @@ _st = {
     "rejoin_opened": [],        # times ZHA joining was opened
     "rejoin_until": 0,          # our joining window ends at
     "rejoin_known": None,       # Zigbee devices known before it; None = not watching
+    "rejoin_alerts": {},        # unknown devices not alerted yet: address -> {since, next}
 }
 
 
@@ -1740,19 +1747,26 @@ def _open_rejoin_window(vent_id, fault, now):
     try:
         # Listed first: without it an unknown device could not be recognised.
         known = _zigbee_ieees()
-        service.call("zha", "permit", duration=REJOIN_WINDOW_SECONDS, blocking=True)
+        recent.append(now)
+        _save_rejoin_times()
     except Exception as e:
-        log.warning(f"keenect: could not open Zigbee joining: {e}")
+        log.warning(f"keenect: Zigbee joining not opened: {e}")
         return
+    # Recorded before the call: it can fail after joining was really opened.
     if _st["rejoin_known"] is None:
         _st["rejoin_known"] = known
     _st["rejoin_until"] = now + REJOIN_WINDOW_SECONDS
-    recent.append(now)
-    _save_rejoin_times()
     wait = REJOIN_BACKOFF[min(fault["windows"], len(REJOIN_BACKOFF) - 1)]
     fault["windows"] += 1
     fault["next_window"] = now + wait
     fault["window_until"] = now + REJOIN_WINDOW_SECONDS
+    try:
+        service.call("zha", "permit", duration=REJOIN_WINDOW_SECONDS, blocking=True)
+    except Exception as e:
+        log.warning(f"keenect: could not open Zigbee joining: {e}")
+        fault["window_until"] = 0
+        _close_rejoin_window()
+        return
     log.warning(f"keenect: Zigbee joining open for {REJOIN_WINDOW_SECONDS}s so {vent_id} can rejoin")
 
 
@@ -1775,21 +1789,16 @@ def _close_rejoin_window():
         log.warning(f"keenect: could not close Zigbee joining early: {e}")
         return
     _st["rejoin_until"] = now
-    log.warning("keenect: Zigbee joining closed, the vent is back")
+    log.warning("keenect: Zigbee joining closed")
 
 
 def _check_unknown_joins():
-    """Phone alert for any device that joined during our window and is not a vent."""
+    """Queue an alert for any device that joined during our window and is not a vent."""
     known = _st["rejoin_known"]
     if known is None:
         return
+    now = time_mod.time()
     new = [i for i in _zigbee_ieees() if i not in known]
-    if time_mod.time() > _st["rejoin_until"] + REJOIN_WATCH_SECONDS:
-        _st["rejoin_known"] = None
-    else:
-        _st["rejoin_known"] = known + new
-    if not new:
-        return
     registry = _entity_registry.async_get(hass)
     vents = []
     for zone in ZONES.values():
@@ -1799,16 +1808,37 @@ def _check_unknown_joins():
                 if entry is not None:
                     vents.append(entry.unique_id[:23])
     for ieee in new:
-        if ieee in vents:
+        if ieee not in vents:
+            log.error(f"keenect: UNKNOWN ZIGBEE DEVICE {ieee} joined during a vent rejoin window")
+            _st["rejoin_alerts"][ieee] = {"since": now, "next": now}
+    # Last: a device counts as known only once its alert is queued.
+    if now > _st["rejoin_until"] + REJOIN_WATCH_SECONDS:
+        _st["rejoin_known"] = None
+    else:
+        _st["rejoin_known"] = known + new
+
+
+def _send_join_alerts():
+    """Send the queued unknown-device alerts; one that fails is tried again."""
+    now = time_mod.time()
+    for ieee in list(_st["rejoin_alerts"].keys()):
+        alert = _st["rejoin_alerts"][ieee]
+        if now < alert["next"]:
             continue
-        log.error(f"keenect: UNKNOWN ZIGBEE DEVICE {ieee} joined during a vent rejoin window")
+        alert["next"] = now + REJOIN_ALERT_RETRY_SECONDS
         title = "Unknown Zigbee device joined"
         text = (f"{ieee} joined while keenect was letting a lost vent back in. "
                 "If you did not add it, remove it in Settings > Devices > Zigbee.")
-        persistent_notification.create(title=title, message=text,
-                                       notification_id=f"keenect_join_{ieee.replace(':', '')}")
-        service.call("notify", "mobile_app_itelephone", title=title, message=text,
-                     data={"push": {"interruption-level": "time-sensitive"}})
+        try:
+            persistent_notification.create(title=title, message=text,
+                                           notification_id=f"keenect_join_{ieee.replace(':', '')}")
+            service.call("notify", "mobile_app_itelephone", title=title, message=text,
+                         data={"push": {"interruption-level": "time-sensitive"}}, blocking=True)
+        except Exception as e:
+            log.warning(f"keenect: alert for {ieee} not sent: {e}")
+            if now - alert["since"] < 86400:
+                continue
+        _st["rejoin_alerts"].pop(ieee, None)
 
 
 def _save_rejoin_times():
@@ -4149,6 +4179,10 @@ def retry_vent_faults():
         _check_unknown_joins()
     except Exception as e:
         log.error(f"keenect: unknown-device check crashed: {e}")
+    try:
+        _send_join_alerts()
+    except Exception as e:
+        log.error(f"keenect: unknown-device alert crashed: {e}")
 
 
 GAS_PRICE_URL = "https://gaschoice.apps.lara.state.mi.us/Choice/CurrentOffers?areaId=2&marketId=1"
