@@ -17,17 +17,21 @@ template:
       # Heat is wanted but the furnace relay is not on. Catches keenect disabled
       # or crashed, ESP32 offline, broken thermostats. Waits out the 2 min
       # short-cycle guard and the 10 min max-run cooldown. Bypass has its own alert.
+      # A room on heat hold (stuck vent, keenect 2.7.0) has its own phone message and
+      # is skipped until the hold's end time, even if keenect stops meanwhile.
       - name: "HVAC Heat Not Running"
         unique_id: hvac_heat_not_running
         device_class: problem
         delay_on: "00:15:00"
         state: >
           {% set ns = namespace(cold=false) %}
+          {% set hold = state_attr('sensor.keenect_status', 'heat_hold') or {} %}
           {% for z, s in [('ben', 'sensor.gw1000_temp_ch7'), ('gene', 'sensor.gw1000_temp_ch6'),
                           ('mbr', 'sensor.gw1000_temp_ch4'), ('first_floor', 'sensor.gw1000_indoor_temperature')] %}
             {% set t = states(s) | float(none) %}
             {% set sp = states('input_number.' ~ z ~ '_heat_setpoint') | float(none) %}
-            {% if t is not none and sp is not none and t <= sp - 0.5 %}{% set ns.cold = true %}{% endif %}
+            {% if t is not none and sp is not none and t <= sp - 0.5
+                  and hold.get(z, 0) < as_timestamp(now()) %}{% set ns.cold = true %}{% endif %}
           {% endfor %}
           {{ ns.cold and is_state('input_select.hvac_mode', 'HEAT')
              and not is_state('switch.hvac_controller_heat', 'on')
@@ -175,8 +179,8 @@ template:
         attributes:
           title: "A vent is not opening"
           message: >
-            A room is calling for heat but none of its vents reports open. keenect opened
-            the other rooms' vents to protect the furnace.
+            A room is calling but none of its vents reports open, and the system needs more
+            airflow. keenect opened the other rooms' vents to protect it.
 
 automation:
   - alias: "HVAC Heat Problem Alert"

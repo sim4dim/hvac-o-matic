@@ -6,6 +6,15 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.7.0 — a stuck vent no longer overheats the house (user, 2026-12-25).
+Many vents here are not controlled and the first-floor register is about 15% open
+at angle 0, so closed Keens do not mean no airflow.
+(1) Heating: the airflow guard opens the other rooms only when the furnace shows
+strain (_furnace_strain). In 145 heat cycles (2026-12-15 to 25) supply air peaked
+at 138°F and pressure at 1.14 hPa. Cooling still opens them at once (coil freeze).
+(2) Heating: a calling room without a confirmed open vent that does not warm up is
+put on hold for an hour (_hold_stuck_zones), so it cannot run the furnace forever.
+
 Version: 2.6.27 — joining windows fail safe.
 (1) A window is counted and watched before joining is opened, so an open call that
 reports an error after taking effect is not missed; joining is then closed again.
@@ -671,6 +680,9 @@ OUTDOOR_TEMP_ENTITY = "sensor.weewx_outdoor_temperature"
 # Supply/return duct sensors (ESPHome hvac-controller)
 SUPPLY_TEMP_ENTITY = "sensor.hvac_controller_supply_temperature"
 RETURN_TEMP_ENTITY = "sensor.hvac_controller_return_temperature"
+PRESSURE_DELTA_ENTITY = "sensor.hvac_controller_pressure_delta"
+SUPPLY_FAULT_ENTITY = "binary_sensor.hvac_controller_supply_sensor_fault"
+HEAT_SWITCH_ENTITY = "switch.hvac_controller_heat"
 # Warmup: hold vents at minimum until supply air is conditioned
 WARMUP_HEAT_DELTA = 15  # supply must be this much warmer than return (°F)
 WARMUP_COOL_DELTA = 10  # supply must be this much cooler than return (°F)
@@ -686,7 +698,16 @@ SENSOR_FAIL_NEUTRAL = 10    # consecutive None readings before moving vents to n
 # Loss-of-control detection (2.6.23)
 EVAL_STALE_SECONDS = 180     # no completed eval for this long -> stop the heartbeat
 TEMPS_LOST_SECONDS = 300     # every zone temp missing this long -> stop the heartbeat
-AIRFLOW_GRACE_SECONDS = 60   # calling zone without a confirmed-open vent -> open the others
+AIRFLOW_GRACE_SECONDS = 60   # calling zone without a confirmed-open vent -> guard acts
+# Heating: the guard acts only beyond these. The ESP32 cuts the heat at 160°F / 10 hPa.
+STRAIN_SUPPLY_F = 145
+STRAIN_PRESSURE_HPA = 1.5
+# Calling room, furnace on, no confirmed open vent: hold it if it gains less than
+# this. With an open vent the slowest 30 min was 0.4°F (master bedroom, 7 of 43).
+HOLD_CHECK_SECONDS = 1800
+HOLD_MIN_GAIN = 0.4
+HOLD_SECONDS = 3600
+HOLD_MIN_TEMP = 55           # never hold a room colder than this
 BYPASS_OPEN_RETRY_SECONDS = 180  # keep re-sending "open" this long after bypass engages
 # The room sensors have no expire_after, so they keep their last value when the
 # GW1000 publisher dies. This one is in the same MQTT payload and does expire
@@ -859,6 +880,10 @@ _st = {
     "bypass_since": None,       # ESP32 bypass engaged since
     "airflow_bad_since": None,  # calling zones without a confirmed-open vent since
     "airflow_relief": False,    # other zones opened because of that
+    "airflow_logged": False,    # "no open vent, but no strain" was logged
+    "airflow_blind_since": None,  # furnace sensors missing since (_furnace_strain)
+    "stall": {},                # zone -> {since, temp, seen}: heating without an open vent
+    "heat_hold": {},            # zone -> {until, watch, lifted, final}, see _hold_stuck_zones
     # Vent command verification (2.6.25), all keyed by vent entity id
     "vent_gen": {},             # number of the newest command; older deliveries stop
     "vent_busy": {},            # delivery in progress since
@@ -1941,15 +1966,18 @@ def _zone_confirmed_open(zn):
 
 
 def _airflow_guard(now, calling):
-    """Never let the furnace/AC run against closed vents.
+    """Protect the furnace/AC when no calling zone has a vent that reports open.
 
-    If no calling zone has a vent that reports open for AIRFLOW_GRACE_SECONDS
-    (dead or stuck Keen, first-floor register offline), open the other zones to
-    their fan position. The stale-vent sweep skips closing while this is active
-    and closes them again once a calling zone's vent is confirmed open."""
+    After AIRFLOW_GRACE_SECONDS of that (dead or stuck Keen, first-floor register
+    offline) open the other zones to their fan position: when cooling at once,
+    when heating only if the furnace shows strain. The stale-vent sweep skips
+    closing while this is active and closes them again once a calling zone's vent
+    is confirmed open."""
     if (not _st["hvac_on"] or not calling
             or any([_zone_confirmed_open(zn) for zn in calling])):
         _st["airflow_bad_since"] = None
+        _st["airflow_blind_since"] = None
+        _st["airflow_logged"] = False
         if _st["airflow_relief"]:
             _st["airflow_relief"] = False
             log.warning("keenect: airflow guard cleared")
@@ -1964,20 +1992,141 @@ def _airflow_guard(now, calling):
     if now - _st["airflow_bad_since"] < AIRFLOW_GRACE_SECONDS:
         return
     if not _st["airflow_relief"]:
+        why = _furnace_strain(now) if _hvac_mode() == "HEAT" else "cooling"
+        if not why:
+            if not _st["airflow_logged"]:
+                _st["airflow_logged"] = True
+                log.warning(f"keenect: no open vent confirmed in calling zones {calling}, "
+                            f"furnace airflow is fine - other vents stay as they are")
+            return
         _st["airflow_relief"] = True
         log.error(f"keenect: AIRFLOW GUARD - no open vent confirmed in calling zones {calling}, "
-                  f"opening the other zones")
+                  f"opening the other zones ({why})")
         try:
             persistent_notification.create(
                 title="Keenect: Vent Not Opening",
                 message=f"{', '.join(calling)} is calling but no vent there reports open. "
-                        f"The other rooms' vents were opened to protect the furnace.",
+                        f"The other rooms' vents were opened to protect the system ({why}).",
                 notification_id="keenect_airflow")
         except Exception:
             pass
     for zn, zone in ZONES.items():
         if zn not in calling:
             _set_vent(zn, zone.get("fan_vo", 30))
+
+
+def _furnace_strain(now):
+    """Why the furnace needs more airflow, or None. Sensors that are missing for
+    AIRFLOW_GRACE_SECONDS count as strain: without them nobody can tell."""
+    supply = _float(SUPPLY_TEMP_ENTITY)
+    pressure = _float(PRESSURE_DELTA_ENTITY)
+    if supply is not None and supply > STRAIN_SUPPLY_F:
+        return f"supply air {supply:.0f}°F"
+    if pressure is not None and pressure > STRAIN_PRESSURE_HPA:
+        return f"duct pressure {pressure:.1f} hPa"
+    if supply is not None and pressure is not None and not _is_on(SUPPLY_FAULT_ENTITY):
+        _st["airflow_blind_since"] = None
+    elif _st["airflow_blind_since"] is None:
+        _st["airflow_blind_since"] = now
+    elif now - _st["airflow_blind_since"] >= AIRFLOW_GRACE_SECONDS:
+        return "furnace sensors not reporting"
+    return None
+
+
+def _vent_in_contact(vent_id):
+    """The vent has no fault and HA has a position for it."""
+    if vent_id in _st["vent_fault"]:
+        return False
+    if vent_id.startswith("cover."):
+        return _cover_position(vent_id) is not None
+    return _float(vent_id) is not None
+
+
+def _hold_stuck_zones(now, results):
+    """Stop a room with a stuck vent from running the furnace without end.
+
+    A room that calls for heat without a confirmed open vent must gain
+    HOLD_MIN_GAIN per HOLD_CHECK_SECONDS of furnace time. If it does not, its call
+    is ignored for HOLD_SECONDS and then tried again. The other rooms still heat."""
+    burning = _hvac_mode() == "HEAT" and _st["hvac_on"] and _is_on(HEAT_SWITCH_ENTITY)
+    for zn, r in results.items():
+        hold = _st["heat_hold"].get(zn)
+        if hold is not None and (now >= hold["until"] or r["temp"] < HOLD_MIN_TEMP):
+            _st["heat_hold"].pop(zn, None)
+            hold = None
+            log.warning(f"keenect: {zn} hold ended, it may call for heat again")
+            try:
+                persistent_notification.dismiss(notification_id=f"keenect_hold_{zn}")
+            except Exception:
+                pass
+        if hold is not None:
+            _check_hold_recovery(zn, hold)
+            if not hold["lifted"]:
+                _st["stall"].pop(zn, None)
+                if r["op"] == "HEATING":
+                    r["op"] = "IDLE"
+                continue
+        if not burning or r["op"] != "HEATING" or r["temp"] < HOLD_MIN_TEMP or _zone_confirmed_open(zn):
+            _st["stall"].pop(zn, None)
+            continue
+        stall = _st["stall"].get(zn)
+        # A gap means keenect was not in control (bypass, disabled): start over.
+        if stall is None or now - stall["seen"] > 120:
+            _st["stall"][zn] = {"since": now, "temp": r["temp"], "seen": now}
+            continue
+        stall["seen"] = now
+        if now - stall["since"] < HOLD_CHECK_SECONDS:
+            continue
+        gain = round(r["temp"] - stall["temp"], 1)
+        if gain >= HOLD_MIN_GAIN:
+            _st["stall"][zn] = {"since": now, "temp": r["temp"], "seen": now}
+            continue
+        _start_hold(zn, now, gain)
+        r["op"] = "IDLE"
+
+
+def _start_hold(zn, now, gain):
+    # Contact or an obstruction (255) only comes back when the vent really recovers.
+    # A vent that just did not move also looks fine once it is told to close, so
+    # that one waits for the full hour.
+    watch = []
+    for vent_id in ZONES[zn]["vents"]:
+        fault = _st["vent_fault"].get(vent_id)
+        if fault is None:
+            real = not _vent_in_contact(vent_id)
+        else:
+            real = fault["kind"] == "lost" or fault["text"].startswith("obstructed")
+        if real:
+            watch.append(vent_id)
+    _st["stall"].pop(zn, None)
+    _st["heat_hold"][zn] = {"until": now + HOLD_SECONDS, "watch": watch, "lifted": False, "final": False}
+    until = dt_mod.datetime.fromtimestamp(now + HOLD_SECONDS).strftime("%H:%M")
+    name = zn.replace("_", " ").title()
+    log.error(f"keenect: HEAT HOLD {zn} until {until}: {gain:+.1f}°F in "
+              f"{HOLD_CHECK_SECONDS // 60} min and no open vent")
+    title = f"Heat paused: {name}"
+    text = (f"{name} changed only {gain:+.1f}° in {HOLD_CHECK_SECONDS // 60} min of heating and its vent does not "
+            f"report open. Heating for it is paused until {until}, then tried again. Power cycle the vent. "
+            "The other rooms heat as usual.")
+    try:
+        persistent_notification.create(title=title, message=text, notification_id=f"keenect_hold_{zn}")
+        service.call("notify", "mobile_app_itelephone", title=title, message=text,
+                     data={"tag": f"keenect_hold_{zn}", "push": {"interruption-level": "time-sensitive"}})
+    except Exception as e:
+        log.warning(f"keenect: heat hold alert for {zn} not sent: {e}")
+
+
+def _check_hold_recovery(zn, hold):
+    """End the hold early once a lost or obstructed vent works again. Only once per
+    hold: a vent that fails again right away would otherwise cycle the furnace."""
+    working = any([_vent_in_contact(v) for v in hold["watch"]])
+    if working and not hold["lifted"] and not hold["final"]:
+        hold["lifted"] = True
+        log.warning(f"keenect: {zn} vent works again, heat hold lifted")
+    elif hold["lifted"] and not working:
+        hold["lifted"] = False
+        hold["final"] = True
+        log.warning(f"keenect: {zn} vent failed again, heat hold back on")
 
 
 def _open_vents_for_bypass(now):
@@ -2641,6 +2790,11 @@ def _eval_master_pass():
             _st["sensor_fail_parked"] = False
             log.info("keenect: all sensors healthy, clearing sensor_fail_parked flag")
 
+    try:
+        _hold_stuck_zones(now, results)
+    except Exception as e:
+        log.error(f"keenect: heat hold check crashed: {e}")  # heating goes on without it
+
     # Pass 2: apply vent actions with complete picture (order-independent)
     _apply_zone_vents(results)
     _update_eta_sensors(results)
@@ -2862,6 +3016,8 @@ def _update_status():
             "cool_lockout": ot is not None and ot < _cool_lockout_temp(),
             "warmup_sensor_available": _st.get("_warmup_sensors_ok", True),
             "airflow_relief": _st["airflow_relief"],
+            # zone -> end time (epoch); read by hvac_heat_alerts.yaml
+            "heat_hold": {z: int(h["until"]) for z, h in _st["heat_hold"].items() if not h["lifted"]},
             "heartbeat_held": _st["heartbeat_held"],
         })
     except Exception as e:

@@ -162,16 +162,26 @@ class Sim:
                          "health_sensors": [], "health_sensors_temp": []}
             self.temps[zn] = "IDLE"
         self.reports_alive = True
+        self.room = {zn: 64.0 for zn in zones}
+        self.furnace = [130, 0.7]         # supply °F, pressure hPa; None = not reporting
+
+        def sensors():
+            for e, x in (("sensor.hvac_controller_supply_temperature", self.furnace[0]),
+                         ("sensor.hvac_controller_pressure_delta", self.furnace[1])):
+                self.states[e] = "unavailable" if x is None else str(x)
+            self.states["switch.hvac_controller_heat"] = "on" if self.st["hvac_on"] else "off"
+            self.states["binary_sensor.hvac_controller_supply_sensor_fault"] = "off"
 
         def eval_zone(zn):
             if zn in self.dead:
                 return None
-            self.st["zone_states"][zn] = self.temps[zn]
-            return {"op": self.temps[zn]}
+            sensors()
+            return {"op": self.temps[zn], "temp": self.room[zn]}
 
         def apply(results):
             for zn, res in results.items():
-                if res["op"] == "HEATING":
+                self.st["zone_states"][zn] = res["op"]
+                if res["op"] in ("HEATING", "COOLING"):
                     g["_set_vent"](zn, 100)
 
         def on():
@@ -287,11 +297,18 @@ def acked_not_moved(s):
 
 
 def stuck_closed(s):
-    """5. Only calling room's vent acknowledges the open but stays closed: furnace needs airflow"""
+    """5. Only calling room's vent stays closed: others open only if the furnace shows strain"""
     s.c.run(30); s.v("gene").obey = False
-    s.temps["gene"] = "HEATING"; s.c.run(300)
-    check("airflow guard opened the other rooms", s.st["airflow_relief"] and s.v("ben").level == 30,
-          (s.st["airflow_relief"], s.v("ben").level))
+    s.temps["gene"] = "HEATING"; s.c.run(600)
+    check("normal furnace readings: other rooms stay closed", not s.st["airflow_relief"] and not s.v("ben").sends[1:]
+          and s.v("ben").level == 0, (s.st["airflow_relief"], s.v("ben").sends))
+    s.furnace[0] = 146; s.c.run(60)
+    check("hot supply air: other rooms opened", s.v("ben").level == 30, s.v("ben").level)
+    s.furnace[0] = 130; s.c.run(300)
+    check("they stay open for the rest of the call", s.v("ben").level == 30, s.v("ben").level)
+    s.v("gene").obey = True; s.c.run(400)
+    check("closed again once the vent opens", s.v("gene").level == 100 and s.v("ben").level == 0,
+          (s.v("gene").level, s.v("ben").level))
 
 
 def obstructed(s):
@@ -443,10 +460,102 @@ def phone_error(s):
     check("each device alerted exactly once", sorted(m[21:23] for m in s.phone) == ["11", "22"], s.phone)
 
 
+def strain_other(s):
+    """20. The guard also acts on duct pressure, and when the furnace sensors are lost"""
+    s.c.run(30); s.v("gene").obey = False
+    s.temps["gene"] = "HEATING"; s.c.run(300); s.furnace[1] = 1.6; s.c.run(60)
+    check("high pressure: opened", s.v("ben").level == 30, s.v("ben").level)
+    s = Sim(); s.c.run(30); s.v("gene").obey = False
+    s.temps["gene"] = "HEATING"; s.c.run(300); s.furnace[0] = None; s.c.run(45); s.furnace[0] = 130; s.c.run(120)
+    check("short sensor gap: not opened", s.v("ben").level == 0, s.v("ben").level)
+    s.furnace[0] = None; s.c.run(120)
+    check("sensors lost for over a minute: opened", s.v("ben").level == 30, s.v("ben").level)
+
+
+def strain_cooling(s):
+    """21. Cooling: the other rooms open at once, as before"""
+    s.mode = "COOL"; s.furnace[0] = 55
+    s.c.run(30); s.v("gene").obey = False
+    s.temps["gene"] = "COOLING"; s.c.run(240)
+    check("opened", s.v("ben").level == 30, s.v("ben").level)
+    s.c.run(7200)
+    check("never put on hold", not s.st["heat_hold"] and not s.phone, s.phone)
+
+
+def hold_basic(s):
+    """22. A stuck room that does not warm up is held for an hour, then tried again"""
+    s.c.run(30); s.v("gene").obey = False
+    s.temps["gene"] = "HEATING"; s.c.run(1700)
+    check("still heating after 28 min", s.st["hvac_on"] and not s.phone)
+    s.c.run(300)
+    check("furnace off after 30 min, one phone alert", not s.st["hvac_on"] and len(s.phone) == 1,
+          (s.st["hvac_on"], s.phone))
+    held = s.published["sensor.keenect_status"][1]["heat_hold"] if "sensor.keenect_status" in s.published else None
+    check("vent looking fine while closed does not end the hold", "gene" in s.st["heat_hold"] and not s.st["hvac_on"], held)
+    s.temps["ben"] = "HEATING"; s.c.run(300)
+    check("another room still heats", s.st["hvac_on"] and s.v("ben").level == 100)
+    s.temps["ben"] = "IDLE"; s.c.run(2700)
+    check("still held at 55 min", not s.st["hvac_on"])
+    s.c.run(700)
+    check("tried again after the hour", s.st["hvac_on"])
+
+
+def hold_warming(s):
+    """23. Stuck vents, but the rooms warm up: 0.4 in 30 min is enough"""
+    s.c.run(30); s.v("gene").reach = False
+    s.temps["gene"] = "HEATING"
+    for _ in range(12):
+        s.c.run(900); s.room["gene"] = round(s.room["gene"] + 0.2, 1)
+    check("never held", s.st["hvac_on"] and not s.st["heat_hold"], s.phone)
+
+
+def hold_open_vent(s):
+    """24. A room that does not warm up although its vent is open (very cold day) is never held"""
+    s.temps["gene"] = "HEATING"; s.c.run(4 * 3600)
+    check("never held", s.st["hvac_on"] and not s.phone and s.v("gene").level == 100, s.phone)
+
+
+def hold_cold(s):
+    """25. Below 55 degrees a room is never held, and a hold ends there"""
+    s.room["gene"] = 54.0; s.c.run(30); s.v("gene").reach = False
+    s.temps["gene"] = "HEATING"; s.c.run(7200)
+    check("never held", s.st["hvac_on"] and not s.phone, s.phone)
+    s.room["gene"] = 56.0; s.c.run(2000)
+    check("held at 56", not s.st["hvac_on"])
+    s.room["gene"] = 54.9; s.c.run(200)
+    check("hold ended when it got colder", s.st["hvac_on"])
+
+
+def hold_power_cycle(s):
+    """26. Obstructed vent (255) on hold, power cycled: heat resumes at once"""
+    s.c.run(30); s.v("gene").obstructed = True
+    s.temps["gene"] = "HEATING"; s.c.run(2100)
+    check("held", not s.st["hvac_on"] and len(s.phone) == 1, s.phone)
+    s.v("gene").obstructed = False; s.c.run(400)
+    check("heating again within 7 min, vent open", s.st["hvac_on"] and s.v("gene").level == 100,
+          (s.st["hvac_on"], s.v("gene").level))
+    s.v("gene").obstructed = True; s.st["vent_levels"].clear(); s.c.run(300)
+    check("failed again: held again", not s.st["hvac_on"], s.st["heat_hold"])
+    s.v("gene").obstructed = False; s.c.run(600)
+    check("no second early release", not s.st["hvac_on"], s.st["heat_hold"])
+
+
+def hold_not_burning(s):
+    """27. keenect off for an hour in between: that time does not count against the room"""
+    s.c.run(30); s.v("gene").reach = False
+    s.temps["gene"] = "HEATING"; s.c.run(900)
+    s.enabled = False; s.c.run(3600); s.enabled = True; s.c.run(900)
+    check("not held", not s.phone, s.phone)
+    s.c.run(1200)
+    check("held after 30 min of its own", len(s.phone) == 1, s.phone)
+
+
 for f in (normal, lost_pairing, lost_dead, acked_not_moved, stuck_closed, obstructed, dead_sensors,
           one_dead_sensor, bypass, silent, superseded, disabled,
           closes_early, stranger, rejoin_vent_new, limit_survives_restart,
-          permit_error, permit_error_open, phone_error):
+          permit_error, permit_error_open, phone_error,
+          strain_other, strain_cooling, hold_basic, hold_warming, hold_open_vent, hold_cold, hold_power_cycle,
+          hold_not_burning):
     scenario(f)
 print(f"\n{SRC}: {'all checks passed' if not fails else str(fails) + ' FAILED'}")
 sys.exit(bool(fails))
