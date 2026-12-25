@@ -6,6 +6,12 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.6.26 — tighter Zigbee joining windows for auto-rejoin.
+(1) Joining is closed as soon as the lost vent answers, not after the full window.
+(2) Any other new Zigbee device that shows up during a window, or in the 2 min
+after it, raises a phone alert.
+(3) The daily limit is kept in REJOIN_STATE_ENTITY, so a restart does not reset it.
+
 Version: 2.6.25 — vent commands are verified (2026-12-24: Gene stayed open and
 off the mesh while HA showed "closed").
 (1) ZHA updates current_position as soon as a vent acknowledges a command, so it
@@ -775,6 +781,8 @@ REJOIN_RETRY_SECONDS = 30       # retry interval while a window is open
 # while one is open, so they are short, spaced out and capped per day.
 REJOIN_BACKOFF = [600, 1800, 3600, 10800, 21600]
 REJOIN_MAX_PER_DAY = 12
+REJOIN_WATCH_SECONDS = 120      # keep looking for unknown devices after a window
+REJOIN_STATE_ENTITY = "pyscript.keenect_rejoin_windows"  # window times, kept over restarts
 
 # Keys persisted via input_text (survive HA restarts)
 _PERSIST_KEYS = [
@@ -851,6 +859,8 @@ _st = {
     "vent_fault": {},           # vents that do not obey, see _vent_failed()
     "vent_ok_at": {},           # last time the vent itself answered a read
     "rejoin_opened": [],        # times ZHA joining was opened
+    "rejoin_until": 0,          # our joining window ends at
+    "rejoin_known": None,       # Zigbee devices known before it; None = not watching
 }
 
 
@@ -1693,6 +1703,7 @@ def _vent_ok(vent_id):
     if fault is not None:
         mins = (time_mod.time() - fault["since"]) / 60
         log.warning(f"keenect: {vent_id} works again after {mins:.0f} min ({fault['text']})")
+        _close_rejoin_window()
         _poll_keen_real_status()
 
 
@@ -1727,16 +1738,92 @@ def _open_rejoin_window(vent_id, fault, now):
     if now < fault["next_window"] or len(recent) >= REJOIN_MAX_PER_DAY:
         return
     try:
+        # Listed first: without it an unknown device could not be recognised.
+        known = _zigbee_ieees()
         service.call("zha", "permit", duration=REJOIN_WINDOW_SECONDS, blocking=True)
     except Exception as e:
         log.warning(f"keenect: could not open Zigbee joining: {e}")
         return
+    if _st["rejoin_known"] is None:
+        _st["rejoin_known"] = known
+    _st["rejoin_until"] = now + REJOIN_WINDOW_SECONDS
     recent.append(now)
+    _save_rejoin_times()
     wait = REJOIN_BACKOFF[min(fault["windows"], len(REJOIN_BACKOFF) - 1)]
     fault["windows"] += 1
     fault["next_window"] = now + wait
     fault["window_until"] = now + REJOIN_WINDOW_SECONDS
     log.warning(f"keenect: Zigbee joining open for {REJOIN_WINDOW_SECONDS}s so {vent_id} can rejoin")
+
+
+def _zigbee_ieees():
+    """Addresses of all devices the Zigbee radio knows, set up in HA or not."""
+    return [str(i) for i in _zha_gateway(hass).application_controller.devices]
+
+
+def _close_rejoin_window():
+    """Close joining early, unless another lost vent still needs it."""
+    now = time_mod.time()
+    if now >= _st["rejoin_until"]:
+        return
+    waiting = [v for v, f in _st["vent_fault"].items() if now < f["window_until"]]
+    if waiting:
+        return
+    try:
+        service.call("zha", "permit", duration=0, blocking=True)
+    except Exception as e:
+        log.warning(f"keenect: could not close Zigbee joining early: {e}")
+        return
+    _st["rejoin_until"] = now
+    log.warning("keenect: Zigbee joining closed, the vent is back")
+
+
+def _check_unknown_joins():
+    """Phone alert for any device that joined during our window and is not a vent."""
+    known = _st["rejoin_known"]
+    if known is None:
+        return
+    new = [i for i in _zigbee_ieees() if i not in known]
+    if time_mod.time() > _st["rejoin_until"] + REJOIN_WATCH_SECONDS:
+        _st["rejoin_known"] = None
+    else:
+        _st["rejoin_known"] = known + new
+    if not new:
+        return
+    registry = _entity_registry.async_get(hass)
+    vents = []
+    for zone in ZONES.values():
+        if zone.get("vent_type") == "cover":
+            for vent_id in zone["vents"]:
+                entry = registry.async_get(vent_id)
+                if entry is not None:
+                    vents.append(entry.unique_id[:23])
+    for ieee in new:
+        if ieee in vents:
+            continue
+        log.error(f"keenect: UNKNOWN ZIGBEE DEVICE {ieee} joined during a vent rejoin window")
+        title = "Unknown Zigbee device joined"
+        text = (f"{ieee} joined while keenect was letting a lost vent back in. "
+                "If you did not add it, remove it in Settings > Devices > Zigbee.")
+        persistent_notification.create(title=title, message=text,
+                                       notification_id=f"keenect_join_{ieee.replace(':', '')}")
+        service.call("notify", "mobile_app_itelephone", title=title, message=text,
+                     data={"push": {"interruption-level": "time-sensitive"}})
+
+
+def _save_rejoin_times():
+    state.set(REJOIN_STATE_ENTITY, ",".join([str(int(t)) for t in _st["rejoin_opened"]]) or "none")
+
+
+def _restore_rejoin_times():
+    """Restore the joining windows of the last 24 h, so a restart keeps the limit."""
+    try:
+        state.persist(REJOIN_STATE_ENTITY, default_value="none")
+        saved = [float(t) for t in str(state.get(REJOIN_STATE_ENTITY)).split(",") if t.strip().isdigit()]
+        _st["rejoin_opened"] = saved + [t for t in _st["rejoin_opened"] if int(t) not in saved]
+        log.info(f"keenect: {len(saved)} joining windows restored, {len(_zigbee_ieees())} Zigbee devices known")
+    except Exception as e:
+        log.error(f"keenect: joining window restore failed: {e}")
 
 
 def _retry_vent_faults():
@@ -3387,6 +3474,7 @@ def on_startup():
         _restore_vent_health_state()
         _restore_saved_setpoints_state()
         _restore_cost_state()
+        _restore_rejoin_times()
         # Backgrounded (task.create): the real-status poll has no
         # business delaying the startup safety-sync/eval path above, and a
         # fetch failure here must never be able to touch furnace control.
@@ -4057,6 +4145,10 @@ def retry_vent_faults():
         _retry_vent_faults()
     except Exception as e:
         log.error(f"keenect: retry_vent_faults crashed: {e}")
+    try:
+        _check_unknown_joins()
+    except Exception as e:
+        log.error(f"keenect: unknown-device check crashed: {e}")
 
 
 GAS_PRICE_URL = "https://gaschoice.apps.lara.state.mi.us/Choice/CurrentOffers?areaId=2&marketId=1"

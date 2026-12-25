@@ -60,6 +60,7 @@ class Sim:
     def __init__(self):
         self.c, self.vents, self.permits, self.logs, self.published = Clock(), {}, [], [], {}
         self.states, self.crashes = {}, []
+        self.phone, self.open_until, self.devices, self.strangers = [], 0, ["radio"], []
         sim = self
 
         class State:
@@ -75,6 +76,9 @@ class Sim:
 
             def getattr(self, e):
                 return {"current_position": sim.vents[e].pos} if e in sim.vents else {}
+
+            def persist(self, e, default_value=None):
+                sim.published.setdefault(e, (default_value, {}))
 
             def set(self, e, v, attrs=None, **k):
                 sim.published[e] = (v, attrs or {})
@@ -95,13 +99,23 @@ class Sim:
             if v.obey and not v.obstructed:
                 v.level = position
 
-        def permit(domain, name, duration=0, blocking=False):
+        def permit(domain, name, duration=0, blocking=False, **k):
+            if domain == "notify":
+                sim.phone.append(k["message"])
+                return
+            sim.open_until = sim.c.now + duration
+            if not duration:
+                return
             sim.permits.append(sim.c.now)
 
             def join():
+                if sim.c.now >= sim.open_until:
+                    return
                 for v in sim.vents.values():
                     if v.pairing:
                         v.pairing, v.reach = False, True
+                sim.devices += sim.strangers
+                sim.strangers = []
             sim.c.at(sim.c.now + 12, join)
 
         class Any:
@@ -163,6 +177,10 @@ class Sim:
                  _save_if_changed=nop, _track_cost=nop, _update_eta_sensors=nop, _enforce_away_setpoints=nop,
                  _state_report_ts=lambda e: self.c.now if self.reports_alive else self.t0)
         self.t0 = self.c.now
+        g["_zha_gateway"] = lambda h: types.SimpleNamespace(
+            application_controller=types.SimpleNamespace(devices={d: None for d in self.devices}))
+        g["_entity_registry"] = types.SimpleNamespace(async_get=lambda h: types.SimpleNamespace(
+            async_get=lambda vid: types.SimpleNamespace(unique_id=vid.ljust(23)[:23] + "-1")))
         self.has_fix = "_read_vent" in g
         if self.has_fix:
             def read(vid):
@@ -332,8 +350,62 @@ def disabled(s):
     check("fault cleared by asking", not s.st.get("vent_fault"), s.st.get("vent_fault"))
 
 
+def closes_early(s):
+    """13. Joining is closed once the vent is back, and stays open for a second lost vent"""
+    s.temps["gene"] = "HEATING"; s.c.run(300)
+    s.v("gene").reach, s.v("gene").pairing = False, True
+    s.temps["gene"] = "IDLE"
+    while not s.permits:
+        s.c.run(5)
+    s.c.run(60)
+    check("vent back and joining closed within 60 s", s.v("gene").reach and s.open_until <= s.c.now,
+          (s.v("gene").reach, s.open_until - s.c.now))
+    check("no phone alert for the vent itself", not s.phone, s.phone)
+    for n in ("ben", "gene"):
+        s.v(n).reach = False
+        s.g["_vent_failed"](f"cover.keen_{n}_zha", 0, ("lost", "test"))
+    s.v("ben").reach = True; s.g["_vent_ok"]("cover.keen_ben_zha")
+    check("still open for the other lost vent", s.open_until > s.c.now)
+
+
+def stranger(s):
+    """14. An unknown device joins during a window"""
+    s.temps["gene"] = "HEATING"; s.c.run(300)
+    s.v("gene").reach, s.v("gene").pairing = False, True; s.strangers = ["aa:bb:cc:dd:ee:ff:00:11"]
+    s.temps["gene"] = "IDLE"; s.c.run(900)
+    check("one phone alert with its address", len(s.phone) == 1 and "aa:bb:cc" in s.phone[0], s.phone)
+    check("watch ended", s.st["rejoin_known"] is None)
+    s.devices.append("added-by-user"); s.c.run(600)
+    check("no alert outside a window", len(s.phone) == 1, s.phone)
+
+
+def rejoin_vent_new(s):
+    """15. The lost vent comes back as a new device"""
+    s.temps["gene"] = "HEATING"; s.c.run(300)
+    s.v("gene").reach, s.v("gene").pairing = False, True
+    s.strangers = ["cover.keen_gene_zha".ljust(23)]
+    s.temps["gene"] = "IDLE"; s.c.run(900)
+    check("no alert for our own vent", s.v("gene").reach and not s.phone, s.phone)
+
+
+def limit_survives_restart(s):
+    """16. The daily limit survives a restart every hour"""
+    s.c.run(30); s.v("gene").reach = False
+    s.g["_set_vent"]("gene", 100)
+    for _ in range(23):
+        s.c.run(3600)
+        s.st.update(rejoin_opened=[], rejoin_until=0, rejoin_known=None, vent_fault={}, vent_busy={}, vent_levels={})
+        s.g["_restore_rejoin_times"]()
+        s.g["_set_vent"]("gene", 100)
+    check("at most 12 windows in 24 h", len(s.permits) == 12, len(s.permits))
+    check("saved state fits in a HA state", len(s.published["pyscript.keenect_rejoin_windows"][0]) < 255)
+    s.c.run(7200)
+    check("opens again once the old ones expire", len(s.permits) > 12, len(s.permits))
+
+
 for f in (normal, lost_pairing, lost_dead, acked_not_moved, stuck_closed, obstructed, dead_sensors,
-          one_dead_sensor, bypass, silent, superseded, disabled):
+          one_dead_sensor, bypass, silent, superseded, disabled,
+          closes_early, stranger, rejoin_vent_new, limit_survives_restart):
     scenario(f)
 print(f"\n{SRC}: {'all checks passed' if not fails else str(fails) + ' FAILED'}")
 sys.exit(bool(fails))
