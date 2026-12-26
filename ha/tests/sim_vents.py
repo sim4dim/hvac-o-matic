@@ -463,7 +463,9 @@ def phone_error(s):
 def strain_other(s):
     """20. The guard also acts on duct pressure, and when the furnace sensors are lost"""
     s.c.run(30); s.v("gene").obey = False
-    s.temps["gene"] = "HEATING"; s.c.run(300); s.furnace[1] = 1.6; s.c.run(60)
+    s.temps["gene"] = "HEATING"; s.c.run(300); s.furnace[1] = 1.9; s.c.run(60)
+    check("pressure below the limit: stays closed", s.v("ben").level == 0, s.v("ben").level)
+    s.furnace[1] = 2.1; s.c.run(60)
     check("high pressure: opened", s.v("ben").level == 30, s.v("ben").level)
     s = Sim(); s.c.run(30); s.v("gene").obey = False
     s.temps["gene"] = "HEATING"; s.c.run(300); s.furnace[0] = None; s.c.run(45); s.furnace[0] = 130; s.c.run(120)

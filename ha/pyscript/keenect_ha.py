@@ -6,6 +6,10 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.7.1 — duct pressure strain limit 1.5 -> 2.0 hPa (user, 2026-12-25).
+With the humidifier bypass closed, pressure peaked at 1.36 hPa in 7 heat cycles
+(1.14 before), too close to 1.5.
+
 Version: 2.7.0 — a stuck vent no longer overheats the house (user, 2026-12-25).
 Many vents here are not controlled and the first-floor register is about 15% open
 at angle 0, so closed Keens do not mean no airflow.
@@ -701,7 +705,7 @@ TEMPS_LOST_SECONDS = 300     # every zone temp missing this long -> stop the hea
 AIRFLOW_GRACE_SECONDS = 60   # calling zone without a confirmed-open vent -> guard acts
 # Heating: the guard acts only beyond these. The ESP32 cuts the heat at 160°F / 10 hPa.
 STRAIN_SUPPLY_F = 145
-STRAIN_PRESSURE_HPA = 1.5
+STRAIN_PRESSURE_HPA = 2.0    # normal heating peaks at 1.36 (humidifier bypass closed)
 # Calling room, furnace on, no confirmed open vent: hold it if it gains less than
 # this. With an open vent the slowest 30 min was 0.4°F (master bedroom, 7 of 43).
 HOLD_CHECK_SECONDS = 1800
