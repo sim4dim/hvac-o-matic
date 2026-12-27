@@ -97,6 +97,12 @@ input_boolean:
     name: Keenect Enabled
     icon: mdi:hvac
 
+  # On: a calling room's vents stay at minimum for up to 2 min at the start of a
+  # heat cycle. Off (normal): they open fully at once.
+  keenect_vent_warmup:
+    name: Hold Vents Low While Furnace Warms Up
+    icon: mdi:fire-alert
+
   enable_recirculation:
     name: Enable Smart Recirculation
     icon: mdi:fan

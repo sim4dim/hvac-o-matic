@@ -6,6 +6,10 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.8.1 — vents open fully at the start of a heat cycle (user, 2026-12-27).
+The 2 min warm-up at minimum opening (heat_min_vo) is now optional:
+input_boolean.keenect_vent_warmup, off by default. Missing helper = off.
+
 Version: 2.8.0 — dashboard indicators that mean something (2026-12-27).
 Checked against 9.6 days of history. No change to heating control, except that a
 crash in the ETA code can no longer stop the control loop.
@@ -700,7 +704,8 @@ RETURN_TEMP_ENTITY = "sensor.hvac_controller_return_temperature"
 PRESSURE_DELTA_ENTITY = "sensor.hvac_controller_pressure_delta"
 SUPPLY_FAULT_ENTITY = "binary_sensor.hvac_controller_supply_sensor_fault"
 HEAT_SWITCH_ENTITY = "switch.hvac_controller_heat"
-# Warmup: hold vents at minimum until supply air is conditioned
+# Warmup: hold vents at minimum until supply air is conditioned (optional, heat only)
+VENT_WARMUP_ENTITY = "input_boolean.keenect_vent_warmup"
 WARMUP_HEAT_DELTA = 15  # supply must be this much warmer than return (°F)
 WARMUP_COOL_DELTA = 10  # supply must be this much cooler than return (°F)
 WARMUP_FIXED_DELAY = 120  # fallback/max delay (seconds)
@@ -2353,7 +2358,8 @@ def _eval_zone(zone_name):
 def _apply_zone_vents(results):
     """Apply vent actions using complete zone state picture (order-independent).
     Called after all zones have been evaluated."""
-    warming_up = _is_warming_up()
+    # _is_warming_up() first: it also tracks the supply/return sensors' health
+    warming_up = _is_warming_up() and _is_on(VENT_WARMUP_ENTITY)
     for zone_name, r in results.items():
         op = r["op"]
         old = r["old"]
@@ -2372,7 +2378,7 @@ def _apply_zone_vents(results):
             else:
                 target = r["heat_sp"]
             opening = _calc_opening(zone_name, op, temp, target)
-            # Heat mode only: cap vents at minimum during warmup to avoid pushing
+            # Optional, heat mode only: cap vents at minimum during warmup to avoid pushing
             # cold air through ducts before the heat exchanger is up to temp.
             # Cool mode does not need this: AC coil cools within seconds of compressor start.
             if warming_up and op == "HEATING":

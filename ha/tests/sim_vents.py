@@ -190,6 +190,7 @@ class Sim:
         def off(emergency=False):
             self.st.update(hvac_on=False, main_state="IDLE", hvac_off_time=self.c.now, vents_closed_after_off=False)
         nop = lambda *a, **k: None
+        self.real_apply = g["_apply_zone_vents"]
         g.update(ZONES=zones, _eval_zone=eval_zone, _apply_zone_vents=apply, _hvac_turn_on=on, _hvac_turn_off=off,
                  _enabled=lambda: self.enabled, _bypass_active=lambda: self.bypass, _hvac_mode=lambda: self.mode,
                  _circ_enabled=lambda: False, _vent_delay=lambda: 180, _hvac_push=nop, _update_status=nop,
@@ -552,12 +553,35 @@ def hold_not_burning(s):
     check("held after 30 min of its own", len(s.phone) == 1, s.phone)
 
 
+def warmup_optional(s):
+    """28. Heat start: vents go straight to 100%; the 2 min hold at minimum only if switched on"""
+    helper = "input_boolean.keenect_vent_warmup"
+
+    def start(switch, wait=0, op="HEATING"):
+        s.states.pop(helper, None)
+        if switch:
+            s.states[helper] = switch
+        s.states["sensor.hvac_controller_supply_temperature"] = "80"
+        s.states["sensor.hvac_controller_return_temperature"] = "75"
+        sent = []
+        s.g["_set_vent"] = lambda zn, pos: sent.append((zn, pos))
+        s.st.update(hvac_on=True, warmup_start=s.c.now - wait)
+        s.real_apply({"ben": {"op": op, "old": "IDLE", "temp": 63.9, "heat_sp": 64.0, "cool_sp": 60.0, "hyst": 1.0}})
+        return sent
+    for name, args, want in (("switch off", ("off",), 100), ("switch missing", (None,), 100),
+                             ("switch on", ("on",), 15), ("switch on, after 2 min", ("on", 121), 100),
+                             ("switch on, cooling", ("on", 0, "COOLING"), 100)):
+        got = start(*args)
+        check(f"{name}: {want}%", got == [("ben", want)], got)
+    s.st["hvac_on"] = False
+
+
 for f in (normal, lost_pairing, lost_dead, acked_not_moved, stuck_closed, obstructed, dead_sensors,
           one_dead_sensor, bypass, silent, superseded, disabled,
           closes_early, stranger, rejoin_vent_new, limit_survives_restart,
           permit_error, permit_error_open, phone_error,
           strain_other, strain_cooling, hold_basic, hold_warming, hold_open_vent, hold_cold, hold_power_cycle,
-          hold_not_burning):
+          hold_not_burning, warmup_optional):
     scenario(f)
 print(f"\n{SRC}: {'all checks passed' if not fails else str(fails) + ' FAILED'}")
 sys.exit(bool(fails))
