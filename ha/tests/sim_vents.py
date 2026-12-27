@@ -601,6 +601,7 @@ def eta_to_start(s):
             ("cooling 1 F/h, 1 F to go", "~1 h", dict(temp_at=lambda m: 66.5 - m / 60)),
             ("cooling, speed known", "~30 min", dict(temp_at=lambda m: 66.5 - m / 60, rates=(2.0, 2.0, 2.0))),
             ("slow cooling between 0.2 F steps", "over 3 h", dict(temp_at=lambda m: 66 - m / 60 * 0.3)),
+            ("steady, one step up for 2 min", "stable", dict(temp_at=lambda m: 65.4 if 85 <= m < 87 else 65.2)),
             ("below the setpoint", "—", dict(temp_at=lambda m: 63.8)),
             ("AC season, room cooling", "stable", dict(temp_at=lambda m: 75 - m / 100, mode="COOL")),
             ("AC season, 1 F/h up, 1 F to go", "~1 h", dict(temp_at=lambda m: 73.5 + m / 60, mode="COOL"))):

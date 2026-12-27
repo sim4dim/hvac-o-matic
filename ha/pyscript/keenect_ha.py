@@ -6,6 +6,10 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.8.3 — ETA to Start needs ETA_TREND_SETTLE_MIN since the room's turning
+point before it shows a time (2026-12-27). A sensor that flicked up one 0.2 F step
+and back looked like fast cooling: "~15 min" for a room 2 F above its setpoint.
+
 Version: 2.8.2 — ETA to Start says "stable" again for a room that is not heading
 for a cycle (2026-12-27). 2.8.0 showed "calculating…" there, for hours, and with
 three learned periods would have shown a time for a room that is flat or warming.
@@ -841,6 +845,7 @@ ETA_STATE_ENTITY = "pyscript.keenect_eta_learned"  # recent run lengths, kept ov
 ETA_KEEP = 6               # runs and idle periods remembered per zone
 ETA_MIN_RUNS = 3           # needed before they are used
 ETA_TREND_MIN = 60         # idle readings used to tell a cooling room from a steady one
+ETA_TREND_SETTLE_MIN = 10  # a room must have been past its turning point this long
 ETA_TREND_MIN_F = 0.1      # F/h towards the setpoint; slower than this is "stable"
 ETA_COAST_MIN = 20         # a room keeps warming about this long after its run
 FURNACE_STAGE_ENTITY = "sensor.furnace_stage"
@@ -2589,9 +2594,9 @@ def _idle_drift(zone_name, op, temp, mode, now):
         return None
     temps = [pt[1] for pt in points]
     turn = temps.index(min(temps) if mode == "COOL" else max(temps))
-    slope = _slope_per_min(points[turn:])
-    if slope is None:
+    if now - points[turn][0] < ETA_TREND_SETTLE_MIN * 60:
         return 0.0
+    slope = _slope_per_min(points[turn:]) or 0.0
     return slope * 60 if mode == "COOL" else -slope * 60
 
 
