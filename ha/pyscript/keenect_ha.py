@@ -6,6 +6,12 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.8.2 — ETA to Start says "stable" again for a room that is not heading
+for a cycle (2026-12-27). 2.8.0 showed "calculating…" there, for hours, and with
+three learned periods would have shown a time for a room that is flat or warming.
+The trend now comes from the last ETA_TREND_MIN minutes of idle, not from 10: the
+room sensors move in 0.2 F steps, so a slowly cooling room looks flat for 20 min.
+
 Version: 2.8.1 — vents open fully at the start of a heat cycle (user, 2026-12-27).
 The 2 min warm-up at minimum opening (heat_min_vo) is now optional:
 input_boolean.keenect_vent_warmup, off by default. Missing helper = off.
@@ -834,6 +840,8 @@ REJOIN_ALERT_RETRY_SECONDS = 300  # an unknown-device alert that could not be se
 ETA_STATE_ENTITY = "pyscript.keenect_eta_learned"  # recent run lengths, kept over restarts
 ETA_KEEP = 6               # runs and idle periods remembered per zone
 ETA_MIN_RUNS = 3           # needed before they are used
+ETA_TREND_MIN = 60         # idle readings used to tell a cooling room from a steady one
+ETA_TREND_MIN_F = 0.1      # F/h towards the setpoint; slower than this is "stable"
 ETA_COAST_MIN = 20         # a room keeps warming about this long after its run
 FURNACE_STAGE_ENTITY = "sensor.furnace_stage"
 NOT_WARMING_MIN = 45       # minutes of heat without...
@@ -897,6 +905,7 @@ _st = {
     "all_none_count": 0,
     # ETA: per-zone rolling (timestamp, temp) buffer for rate/ETA computation
     "zone_temp_history": {},
+    "idle_temps": {},           # zone -> [(time, temp)] of the current idle period
     "eta_track": {},            # zone -> current run or idle period, see _learn_zone_run
     "eta_learned": {},          # zone -> {"runs": [min], "rates": [F/h]}
     "eta_mode": None,           # HEAT/COOL the learned values belong to
@@ -2551,6 +2560,41 @@ def _typical_run_left(zone_name, tr, now):
     return med - (now - tr["t"]) / 60.0, spread <= max(4, 0.25 * med)
 
 
+def _slope_per_min(points):
+    """Least-squares slope of [(time, temp)] in F/min, None if there is too little"""
+    if len(points) < 3:
+        return None
+    t0 = points[0][0]
+    n = len(points)
+    xs = [(pt[0] - t0) / 60.0 for pt in points]
+    ys = [pt[1] for pt in points]
+    sum_x = sum(xs)
+    denom = n * sum([x * x for x in xs]) - sum_x * sum_x
+    if abs(denom) <= 1e-9:
+        return None
+    return (n * sum([x * y for x, y in zip(xs, ys)]) - sum_x * sum(ys)) / denom
+
+
+def _idle_drift(zone_name, op, temp, mode, now):
+    """How fast an idle room moves towards its next cycle, F/h, measured from its
+    turning point (it still warms for a while after a run). None = under 10 min of
+    readings."""
+    if op != "IDLE":
+        _st["idle_temps"][zone_name] = []
+        return None
+    points = [pt for pt in _st["idle_temps"].get(zone_name, []) if pt[0] >= now - ETA_TREND_MIN * 60]
+    points.append((now, temp))
+    _st["idle_temps"][zone_name] = points
+    if now - points[0][0] < 600:
+        return None
+    temps = [pt[1] for pt in points]
+    turn = temps.index(min(temps) if mode == "COOL" else max(temps))
+    slope = _slope_per_min(points[turn:])
+    if slope is None:
+        return 0.0
+    return slope * 60 if mode == "COOL" else -slope * 60
+
+
 def _rough_eta(minutes):
     for limit, label in ((20, "~15 min"), (45, "~30 min"), (90, "~1 h"), (150, "~2 h"), (210, "~3 h")):
         if minutes < limit:
@@ -2603,21 +2647,9 @@ def _update_eta_sensors(results):
         else:
             gap = None
 
-        # Compute least-squares linear slope once per zone for reuse below.
-        slope = None
-        if len(buf) >= 3:
-            t0 = buf[0][0]
-            n = len(buf)
-            xs = [(pt[0] - t0) / 60.0 for pt in buf]
-            ys = [pt[1] for pt in buf]
-            sum_x = sum(xs)
-            sum_y = sum(ys)
-            sum_xx = sum([x * x for x in xs])
-            sum_xy = sum([x * y for x, y in zip(xs, ys)])
-            denom = n * sum_xx - sum_x * sum_x
-            if abs(denom) > 1e-9:
-                slope = (n * sum_xy - sum_x * sum_y) / denom
-                rate_f_per_min = round(slope, 4)
+        slope = _slope_per_min(buf)
+        if slope is not None:
+            rate_f_per_min = round(slope, 4)
 
         # ETA to target (HEATING / COOLING zones)
         eta_min = None
@@ -2638,23 +2670,25 @@ def _update_eta_sensors(results):
         eta_start_state = "—"
         eta_start_min = None
         setpoint_start = None
+        drift = _idle_drift(zone_name, op, temp, sys_mode, now)
         if op == "IDLE" and sys_mode in ("HEAT", "COOL"):
             setpoint_start = heat_sp if sys_mode == "HEAT" else cool_sp
             if setpoint_start is not None:
                 gap_start = temp - setpoint_start if sys_mode == "HEAT" else setpoint_start - temp
                 rates = _st["eta_learned"].get(zone_name, {}).get("rates", [])
-                drift = None
-                if slope is not None:
-                    drift = -slope * 60 if sys_mode == "HEAT" else slope * 60
+                # Right after a clean run the room still warms, but it will cool as usual
+                coast = max(0, ETA_COAST_MIN - (now - track["t"]) / 60.0) if track["clean"] else 0
+                known = len(rates) >= ETA_MIN_RUNS
                 if gap_start <= 0:
                     eta_start_state = "—"
-                elif len(rates) >= ETA_MIN_RUNS:
-                    coast = max(0, ETA_COAST_MIN - (now - track["t"]) / 60.0) if track["clean"] else 0
+                elif known and coast > 0:
                     eta_start_min = gap_start / _median(rates) * 60 + coast
-                elif drift is not None and drift > 0.06:
-                    eta_start_min = gap_start / drift * 60
-                else:
+                elif drift is None:
                     eta_start_state = "calculating…"
+                elif drift < ETA_TREND_MIN_F:
+                    eta_start_state = "stable"
+                else:
+                    eta_start_min = gap_start / (_median(rates) if known else drift) * 60
                 if eta_start_min is not None:
                     eta_start_state = _rough_eta(eta_start_min)
 

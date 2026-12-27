@@ -191,6 +191,7 @@ class Sim:
             self.st.update(hvac_on=False, main_state="IDLE", hvac_off_time=self.c.now, vents_closed_after_off=False)
         nop = lambda *a, **k: None
         self.real_apply = g["_apply_zone_vents"]
+        self.real_eta = g["_update_eta_sensors"]
         g.update(ZONES=zones, _eval_zone=eval_zone, _apply_zone_vents=apply, _hvac_turn_on=on, _hvac_turn_off=off,
                  _enabled=lambda: self.enabled, _bypass_active=lambda: self.bypass, _hvac_mode=lambda: self.mode,
                  _circ_enabled=lambda: False, _vent_delay=lambda: 180, _hvac_push=nop, _update_status=nop,
@@ -576,12 +577,47 @@ def warmup_optional(s):
     s.st["hvac_on"] = False
 
 
+def eta_to_start(s):
+    """29. ETA to Start: a time only while the room heads for a cycle, else stable"""
+    s.g["_hysteresis"] = lambda: 1.0
+
+    def shown(temp_at, minutes=90, rates=(), mode="HEAT", op="IDLE", keep=False):
+        """temp_at(minute) -> room temperature; returns what the page says at the end"""
+        s.mode = mode
+        if not keep:
+            s.st.update(eta_mode=mode, eta_track={}, idle_temps={}, zone_temp_history={},
+                        eta_learned={"ben": {"runs": [], "rates": list(rates)}})
+        for i in range(minutes * 2 + 1):
+            s.real_eta({"ben": {"op": op, "temp": round(temp_at(i / 2) * 5) / 5, "heat_sp": 64.0, "cool_sp": 76.0}})
+            s.c.now += 30
+        return s.published["sensor.keenect_eta_start_ben"][0]
+    fast = (1.3, 1.4, 1.5)
+    for name, want, args in (
+            ("flat", "stable", dict(temp_at=lambda m: 65.6)),
+            ("warming", "stable", dict(temp_at=lambda m: 65 + m / 100)),
+            ("flat, cooling speed known", "stable", dict(temp_at=lambda m: 65.6, rates=fast)),
+            ("warming, cooling speed known", "stable", dict(temp_at=lambda m: 65 + m / 100, rates=fast)),
+            ("just restarted", "calculating…", dict(temp_at=lambda m: 65.6, minutes=5)),
+            ("cooling 1 F/h, 1 F to go", "~1 h", dict(temp_at=lambda m: 66.5 - m / 60)),
+            ("cooling, speed known", "~30 min", dict(temp_at=lambda m: 66.5 - m / 60, rates=(2.0, 2.0, 2.0))),
+            ("slow cooling between 0.2 F steps", "over 3 h", dict(temp_at=lambda m: 66 - m / 60 * 0.3)),
+            ("below the setpoint", "—", dict(temp_at=lambda m: 63.8)),
+            ("AC season, room cooling", "stable", dict(temp_at=lambda m: 75 - m / 100, mode="COOL")),
+            ("AC season, 1 F/h up, 1 F to go", "~1 h", dict(temp_at=lambda m: 73.5 + m / 60, mode="COOL"))):
+        got = shown(**args)
+        check(f"{name}: {want}", got == want, got)
+    shown(lambda m: 66, rates=fast)
+    shown(lambda m: 64 + m / 20, minutes=20, op="HEATING", keep=True)
+    got = shown(lambda m: 65 + m / 50, minutes=5, keep=True)
+    check("right after a run, speed known: a time", got == "~1 h", got)
+
+
 for f in (normal, lost_pairing, lost_dead, acked_not_moved, stuck_closed, obstructed, dead_sensors,
           one_dead_sensor, bypass, silent, superseded, disabled,
           closes_early, stranger, rejoin_vent_new, limit_survives_restart,
           permit_error, permit_error_open, phone_error,
           strain_other, strain_cooling, hold_basic, hold_warming, hold_open_vent, hold_cold, hold_power_cycle,
-          hold_not_burning, warmup_optional):
+          hold_not_burning, warmup_optional, eta_to_start):
     scenario(f)
 print(f"\n{SRC}: {'all checks passed' if not fails else str(fails) + ' FAILED'}")
 sys.exit(bool(fails))
