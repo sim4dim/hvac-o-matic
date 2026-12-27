@@ -215,7 +215,7 @@ views:
           - type: custom:fold-entity-row
             head:
               type: section
-              label: "Overnight Heat Loss"
+              label: "8 h drop if heat were off (35°F colder outside)"
             entities:
               - entity: sensor.keenect_drift
               - entity: sensor.keenect_drift_ben

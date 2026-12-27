@@ -6,6 +6,19 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.8.0 — dashboard indicators that mean something (2026-12-27).
+Checked against 9.6 days of history. No change to heating control, except that a
+crash in the ETA code can no longer stop the control loop.
+- ETA to Target: a room whose recent runs took about equally long counts down from
+  their median; otherwise the measured slope, as before.
+- ETA to Start: rough ("~1 h"), from how fast the room cooled in its last idle
+  periods. The 10-minute slope was 10-25 min early and blank half the time.
+- Anomalies: checks rooms that do not warm, lost/stuck vents, duct pressure, high
+  fire and jumping sensors. It used to look only for a room cooling during heat,
+  about 10% of the time, and never reported anything but OK.
+- Heat loss: from furnace-off stretches, shown as the 8 h drop at a fixed 35 F
+  difference, so it compares rooms and not the weather.
+
 Version: 2.7.1 — duct pressure strain limit 1.5 -> 2.0 hPa (user, 2026-12-25).
 With the humidifier bypass closed, pressure peaked at 1.36 hPa in 7 heat cycles
 (1.14 before), too close to 1.5.
@@ -813,6 +826,16 @@ REJOIN_BACKOFF = [600, 1800, 3600, 10800, 21600]
 REJOIN_MAX_PER_DAY = 12
 REJOIN_WATCH_SECONDS = 120      # keep looking for unknown devices after a window
 REJOIN_ALERT_RETRY_SECONDS = 300  # an unknown-device alert that could not be sent
+ETA_STATE_ENTITY = "pyscript.keenect_eta_learned"  # recent run lengths, kept over restarts
+ETA_KEEP = 6               # runs and idle periods remembered per zone
+ETA_MIN_RUNS = 3           # needed before they are used
+ETA_COAST_MIN = 20         # a room keeps warming about this long after its run
+FURNACE_STAGE_ENTITY = "sensor.furnace_stage"
+NOT_WARMING_MIN = 45       # minutes of heat without...
+NOT_WARMING_F = 0.3        # ...this much gain = not warming
+NO_HIGH_FIRE_MIN = 16      # the furnace switches to high fire after 10-11 min
+SENSOR_JUMP_F = 2.5        # a room cannot change this much in 15 min
+SENSOR_JUMP_SHOW = 6 * 3600  # how long a jump stays listed
 REJOIN_STATE_ENTITY = "pyscript.keenect_rejoin_windows"  # window times, kept over restarts
 
 # Keys persisted via input_text (survive HA restarts)
@@ -869,6 +892,10 @@ _st = {
     "all_none_count": 0,
     # ETA: per-zone rolling (timestamp, temp) buffer for rate/ETA computation
     "zone_temp_history": {},
+    "eta_track": {},            # zone -> current run or idle period, see _learn_zone_run
+    "eta_learned": {},          # zone -> {"runs": [min], "rates": [F/h]}
+    "eta_mode": None,           # HEAT/COOL the learned values belong to
+    "sensor_jumps": {},         # zone -> {"at": time, "change": F}
     # Setpoint attribution: zone -> (user_name, timestamp) captured from climate.set_temperature
     # so the follow-on input_number change can be attributed to the real user.
     "setpoint_user_pending": {},
@@ -2434,10 +2461,102 @@ def _update_cost_sensors():
 # ---------------------------------------------------------------------------
 # ETA to target
 # ---------------------------------------------------------------------------
+def _median(values):
+    v = sorted(values)
+    n = len(v)
+    if not n:
+        return None
+    return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2.0
+
+
+def _save_eta_learned():
+    """One line, under HA's 255-character limit: HEAT|ben:18,17/72,65|... (min / 0.01 F/h)"""
+    parts = [str(_st["eta_mode"])]
+    for zn, d in _st["eta_learned"].items():
+        runs = ",".join([str(int(x)) for x in d["runs"]])
+        rates = ",".join([str(int(round(x * 100))) for x in d["rates"]])
+        parts.append(f"{zn}:{runs}/{rates}")
+    text = "|".join(parts)
+    if len(text) <= 250:
+        state.set(ETA_STATE_ENTITY, text)
+
+
+def _restore_eta_learned():
+    try:
+        state.persist(ETA_STATE_ENTITY, default_value="none")
+        parts = str(state.get(ETA_STATE_ENTITY)).split("|")
+        if parts[0] not in ("HEAT", "COOL"):
+            return
+        learned = {}
+        for part in parts[1:]:
+            zn, nums = part.split(":")
+            runs, rates = nums.split("/")
+            learned[zn] = {"runs": [int(x) for x in runs.split(",") if x],
+                           "rates": [int(x) / 100.0 for x in rates.split(",") if x]}
+        _st["eta_mode"] = parts[0]
+        _st["eta_learned"] = learned
+    except Exception as e:
+        log.error(f"keenect: ETA history restore failed: {e}")
+
+
+def _learn_zone_run(zone_name, op, temp, setpoint, mode, now):
+    """Remember how long each full run took and how fast the room cooled between
+    runs. Only periods seen from start to end with an unchanged setpoint count."""
+    if mode != _st["eta_mode"]:
+        _st["eta_mode"] = mode
+        _st["eta_learned"] = {}
+    tr = _st["eta_track"].get(zone_name)
+    if tr is not None and tr["op"] == op:
+        if tr["setpoint"] != setpoint:
+            tr["setpoint"] = setpoint
+            tr["clean"] = False
+        if op == "IDLE" and tr["coast_t"] is None and now - tr["t"] >= ETA_COAST_MIN * 60:
+            tr["coast_t"] = now
+            tr["coast_temp"] = temp
+        return tr
+    if tr is not None and tr["clean"] and tr["setpoint"] == setpoint:
+        minutes = (now - tr["t"]) / 60.0
+        d = _st["eta_learned"].setdefault(zone_name, {"runs": [], "rates": []})
+        if tr["op"] in ("HEATING", "COOLING") and op == "IDLE" and minutes >= 5:
+            d["runs"] = (d["runs"] + [round(minutes)])[-ETA_KEEP:]
+            _save_eta_learned()
+        elif tr["op"] == "IDLE" and op in ("HEATING", "COOLING") and tr["coast_t"] is not None:
+            hours = (now - tr["coast_t"]) / 3600.0
+            if hours >= 0.25:
+                rate = abs(tr["coast_temp"] - temp) / hours
+                if rate >= 0.1:
+                    d["rates"] = (d["rates"] + [round(rate, 2)])[-ETA_KEEP:]
+                    _save_eta_learned()
+    natural = setpoint is not None and (op == "IDLE" or abs(temp - setpoint) <= 0.4)
+    tr = {"op": op, "t": now, "temp": temp, "setpoint": setpoint,
+          "clean": tr is not None and natural and tr["setpoint"] == setpoint,
+          "coast_t": None, "coast_temp": None}
+    _st["eta_track"][zone_name] = tr
+    return tr
+
+
+def _typical_run_left(zone_name, tr, now):
+    """(minutes left by the median of recent runs, are those runs alike)"""
+    runs = sorted(_st["eta_learned"].get(zone_name, {}).get("runs", []))
+    if len(runs) < ETA_MIN_RUNS or not tr["clean"]:
+        return None, False
+    med = _median(runs)
+    spread = runs[(3 * len(runs)) // 4] - runs[len(runs) // 4]
+    return med - (now - tr["t"]) / 60.0, spread <= max(4, 0.25 * med)
+
+
+def _rough_eta(minutes):
+    for limit, label in ((20, "~15 min"), (45, "~30 min"), (90, "~1 h"), (150, "~2 h"), (210, "~3 h")):
+        if minutes < limit:
+            return label
+    return "over 3 h"
+
+
 def _update_eta_sensors(results):
     """Compute per-zone ETA-to-target from rolling in-memory temp buffer.
     Updates sensor.keenect_eta_{zone} for each zone in results.
-    Uses least-squares linear slope over last 10 min of temp readings.
+    Uses recent run lengths and cooling rates (_learn_zone_run), else the
+    least-squares slope over the last 10 min of temp readings.
     Pyscript sandbox: no generator expressions — list comprehensions only."""
     now = time_mod.time()
     history_window = 600  # 10 minutes
@@ -2458,6 +2577,9 @@ def _update_eta_sensors(results):
         cutoff = now - history_window
         buf = [pt for pt in buf if pt[0] >= cutoff]
         _st["zone_temp_history"][zone_name] = buf
+
+        sys_mode = _hvac_mode()
+        track = _learn_zone_run(zone_name, op, temp, cool_sp if sys_mode == "COOL" else heat_sp, sys_mode, now)
 
         # Determine active setpoint and direction
         eta_state = "—"
@@ -2492,51 +2614,43 @@ def _update_eta_sensors(results):
                 rate_f_per_min = round(slope, 4)
 
         # ETA to target (HEATING / COOLING zones)
+        eta_min = None
         if gap is not None and gap > 0:
-            if slope is not None:
-                if op == "HEATING" and slope > 0.001:
-                    eta_min = gap / slope
-                    eta_state = ">120" if eta_min > 120 else str(round(eta_min))
-                elif op == "COOLING" and slope < -0.001:
-                    eta_min = gap / abs(slope)
-                    eta_state = ">120" if eta_min > 120 else str(round(eta_min))
-                else:
-                    eta_state = "calculating…"
+            toward = slope if op == "HEATING" else (-slope if slope is not None else None)
+            by_slope = gap / toward if toward is not None and toward > 0.001 else None
+            by_runs, alike = _typical_run_left(zone_name, track, now)
+            if by_runs is not None and by_runs >= 1 and (alike or by_slope is None):
+                eta_min = by_runs
             else:
+                eta_min = by_slope
+            if eta_min is None:
                 eta_state = "calculating…"
+            else:
+                eta_state = ">120" if eta_min > 120 else str(max(1, round(eta_min)))
 
         # ETA to start (IDLE zones): how long until temp drifts to the demand threshold?
         eta_start_state = "—"
+        eta_start_min = None
         setpoint_start = None
-        if op == "IDLE":
-            sys_mode = _hvac_mode()
-            # "calculating…" = not enough data yet (no slope); "stable" = we have
-            # a trend but temp is flat or drifting AWAY from the threshold, so no
-            # cycle is approaching (common at idle when HVAC is holding the house).
-            if sys_mode == "HEAT" and heat_sp is not None:
-                setpoint_start = heat_sp
-                gap_start = temp - heat_sp  # positive when above setpoint
+        if op == "IDLE" and sys_mode in ("HEAT", "COOL"):
+            setpoint_start = heat_sp if sys_mode == "HEAT" else cool_sp
+            if setpoint_start is not None:
+                gap_start = temp - setpoint_start if sys_mode == "HEAT" else setpoint_start - temp
+                rates = _st["eta_learned"].get(zone_name, {}).get("rates", [])
+                drift = None
+                if slope is not None:
+                    drift = -slope * 60 if sys_mode == "HEAT" else slope * 60
                 if gap_start <= 0:
                     eta_start_state = "—"
-                elif slope is None:
-                    eta_start_state = "calculating…"
-                elif slope < -0.001:  # cooling toward the heat threshold
-                    eta_min = gap_start / abs(slope)
-                    eta_start_state = ">120" if eta_min > 120 else str(round(eta_min))
+                elif len(rates) >= ETA_MIN_RUNS:
+                    coast = max(0, ETA_COAST_MIN - (now - track["t"]) / 60.0) if track["clean"] else 0
+                    eta_start_min = gap_start / _median(rates) * 60 + coast
+                elif drift is not None and drift > 0.06:
+                    eta_start_min = gap_start / drift * 60
                 else:
-                    eta_start_state = "stable"
-            elif sys_mode == "COOL" and cool_sp is not None:
-                setpoint_start = cool_sp
-                gap_start = cool_sp - temp  # positive when below setpoint
-                if gap_start <= 0:
-                    eta_start_state = "—"
-                elif slope is None:
                     eta_start_state = "calculating…"
-                elif slope > 0.001:  # warming toward the cool threshold
-                    eta_min = gap_start / slope
-                    eta_start_state = ">120" if eta_min > 120 else str(round(eta_min))
-                else:
-                    eta_start_state = "stable"
+                if eta_start_min is not None:
+                    eta_start_state = _rough_eta(eta_start_min)
 
         display = zone_name.replace("_", " ").title()
         state.set(f"sensor.keenect_eta_{zone_name}", eta_state, {
@@ -2552,7 +2666,7 @@ def _update_eta_sensors(results):
         state.set(f"sensor.keenect_eta_start_{zone_name}", eta_start_state, {
             "friendly_name": f"{display} ETA to Start",
             "icon": "mdi:timer-sand",
-            "unit_of_measurement": "min",
+            "eta_min": None if eta_start_min is None else round(eta_start_min),
             "current_temp": temp,
             "setpoint": setpoint_start,
             "rate_f_per_min": rate_f_per_min,
@@ -2801,7 +2915,10 @@ def _eval_master_pass():
 
     # Pass 2: apply vent actions with complete picture (order-independent)
     _apply_zone_vents(results)
-    _update_eta_sensors(results)
+    try:
+        _update_eta_sensors(results)
+    except Exception as e:
+        log.error(f"keenect: ETA update crashed: {e}")  # display only: control goes on
 
     # Zones parked at fan position for a dead sensor. Closing them below would
     # only make the next eval open them again, every 15s (2.6.25).
@@ -3665,6 +3782,7 @@ def on_startup():
         _restore_saved_setpoints_state()
         _restore_cost_state()
         _restore_rejoin_times()
+        _restore_eta_learned()
         # Backgrounded (task.create): the real-status poll has no
         # business delaying the startup safety-sync/eval path above, and a
         # fetch failure here must never be able to touch furnace control.
@@ -3672,9 +3790,9 @@ def on_startup():
         _update_status()
         _update_setpoint_log_sensor()
         _update_cost_sensors()  # publish initial sensor values
-        state.set("sensor.keenect_anomalies", "OK", {
+        state.set("sensor.keenect_anomalies", "Not checked yet", {
             "friendly_name": "HVAC Anomalies",
-            "icon": "mdi:check-circle",
+            "icon": "mdi:help-circle",
             "anomalies": [],
         })
         # Overnight heat-loss analysis on startup (also daily at 03:00)
@@ -4400,10 +4518,17 @@ from homeassistant.components.recorder import history as _recorder_history
 
 ANOMALY_THRESHOLD = 1.0  # °F wrong-direction movement triggers alert
 ANOMALY_WINDOW = 30  # minutes of history to analyze
-HISTORY_LEARN_DAYS = 7  # days of history for the overnight heat-loss analysis
+HISTORY_LEARN_DAYS = 7  # days of history for the heat-loss analysis
+HEAT_LOSS_REF_DIFF = 35  # °F indoor-outdoor for the shown drop: same weather for every room and day
 
 
-def _history_series(entity_id, minutes, interval_min):
+def _on_off(value):
+    if value not in ("on", "off"):
+        raise ValueError(value)
+    return 1.0 if value == "on" else 0.0
+
+
+def _history_series(entity_id, minutes, interval_min, convert=float):
     """entity_id's value every interval_min over the last `minutes`, read from
     HA's recorder. Each sample is the last numeric state at or before that
     time (like InfluxDB's fill(previous)); None before the first known value,
@@ -4419,7 +4544,7 @@ def _history_series(entity_id, minutes, interval_min):
     pts = []
     for s in res.get(entity_id, []):
         try:
-            pts.append((s.last_updated.timestamp(), float(s.state)))
+            pts.append((s.last_updated.timestamp(), convert(s.state)))
         except (TypeError, ValueError):
             continue  # unavailable/unknown: keep the previous value
     out = []
@@ -4438,162 +4563,113 @@ def _history_series(entity_id, minutes, interval_min):
 
 
 def _learn_drift_rates():
-    """Analyze how fast each zone loses heat when HVAC is off (insulation metric)."""
+    """How fast each room loses heat while the furnace and AC are off.
+
+    For every stretch from 30 min after switch-off to the next start (at least
+    30 min long): drop / (time x indoor-outdoor difference). The median over the
+    last 7 days is the room's rate, in 1/h. Stretches where the room did not cool
+    count too; leaving them out, or taking only the slow ones, skews the result."""
+    step = 10
+    minutes = HISTORY_LEARN_DAYS * 1440
     try:
-        outdoor_temps = _history_series(OUTDOOR_TEMP_ENTITY, HISTORY_LEARN_DAYS * 1440, 30)
+        outdoor = _history_series(OUTDOOR_TEMP_ENTITY, minutes, step)
+        heat = _history_series("switch.hvac_controller_heat", minutes, step, _on_off)
+        cool = _history_series("switch.hvac_controller_cool", minutes, step, _on_off)
     except Exception as e:
-        log.warning(f"keenect: drift analysis - outdoor history query failed: {e}")
+        log.warning(f"keenect: heat loss analysis - history query failed: {e}")
         return {}
-    if len([v for v in outdoor_temps if v is not None]) < 10:
-        log.warning("keenect: drift analysis - no outdoor temp data")
-        return {}
+    n = min(len(outdoor), len(heat), len(cool))
+    stretches = []
+    begin = None
+    for i in range(n):
+        off = heat[i] == 0.0 and cool[i] in (0.0, None)
+        if off and begin is None:
+            begin = i
+        if begin is not None and (not off or i == n - 1):
+            if i - 1 - (begin + 3) >= 3:
+                stretches.append((begin + 3, i - 1))
+            begin = None
 
-    # Combine active zones and passive (sensor-only) zones for drift analysis
-    all_drift_zones = {}
+    sensors = {}
     for zone_name, zone in ZONES.items():
-        all_drift_zones[zone_name] = zone["temp_sensor"]
+        sensors[zone_name] = zone["temp_sensor"]
     for zone_name, zone in PASSIVE_ZONES.items():
-        all_drift_zones[zone_name] = zone["temp_sensor"]
-
+        sensors[zone_name] = zone["temp_sensor"]
     drift = {}
-    for zone_name, temp_sensor in all_drift_zones.items():
+    for zone_name, temp_sensor in sensors.items():
         try:
-            zone_temps = _history_series(temp_sensor, HISTORY_LEARN_DAYS * 1440, 30)
+            temps = _history_series(temp_sensor, minutes, step)
         except Exception as e:
-            log.warning(f"keenect: drift history query failed for {zone_name}: {e}")
+            log.warning(f"keenect: heat loss history query failed for {zone_name}: {e}")
             continue
-        if len([v for v in zone_temps if v is not None]) < 10:
-            continue
-
-        # Use the shorter list length
-        n = min(len(zone_temps), len(outdoor_temps))
-
-        # Detect sensor resolution from minimum observed step
-        deltas = [abs(zone_temps[i] - zone_temps[i - 1])
-                  for i in range(1, len(zone_temps))
-                  if zone_temps[i] is not None and zone_temps[i - 1] is not None
-                  and abs(zone_temps[i] - zone_temps[i - 1]) > 0.01]
-        min_step = min(deltas) if deltas else 0.1
-
-        # Sliding window: coarse sensors (Sonoff ~1°F steps) need wider windows
-        # to average out quantization artifacts. Fine sensors use single interval.
-        if min_step > 0.3:
-            window = min(int(min_step / 0.2) + 1, 12)  # cap at 6 hours
-        else:
-            window = 1
-        window_hours = window * 0.5  # each interval is 30 min
-
-        # Fixed ceiling — windowing handles coarse-sensor inflation
-        ceiling = 0.08
-
-        heat_loss_rates = []  # °F/h per °F delta (winter: indoor dropping toward outdoor)
-        heat_gain_rates = []  # °F/h per °F delta (summer: indoor rising toward outdoor)
-
-        for i in range(window, n):
-            indoor = zone_temps[i - window]
-            indoor_next = zone_temps[i]
-            outdoor_win = outdoor_temps[i - window:i]
-            if indoor is None or indoor_next is None or None in outdoor_win:
-                continue  # before the first recorded value
-            delta_indoor = indoor_next - indoor  # negative = cooling
-
-            # Average outdoor temp over the window for stable normalization
-            outdoor_sum = 0.0
-            for j in range(i - window, i):
-                outdoor_sum = outdoor_sum + outdoor_temps[j]
-            outdoor = outdoor_sum / window
-
-            diff = indoor - outdoor  # positive in winter (indoor warmer)
-
-            if abs(diff) < 5:
-                continue  # Not enough temp difference to measure drift
-
-            rate_per_hour = delta_indoor / window_hours
-
-            # Heat loss: indoor dropping, indoor > outdoor (winter drift)
-            if diff > 5 and rate_per_hour < -0.05:
-                normalized = abs(rate_per_hour) / diff
-                if normalized < ceiling:
-                    heat_loss_rates.append(normalized)
-
-            # Heat gain: indoor rising, outdoor > indoor (summer drift)
-            if diff < -5 and rate_per_hour > 0.05:
-                normalized = rate_per_hour / abs(diff)
-                if normalized < ceiling:
-                    heat_gain_rates.append(normalized)
-
-        heat_loss_rates.sort()
-        heat_gain_rates.sort()
-
-        # Use 25th percentile — natural drift is the slowest cooling rate
-        loss_p25 = heat_loss_rates[len(heat_loss_rates) // 4] if heat_loss_rates else 0
-        gain_p25 = heat_gain_rates[len(heat_gain_rates) // 4] if heat_gain_rates else 0
-
+        loss = []
+        gain = []
+        for a, b in stretches:
+            if b >= len(temps) or None in temps[a:b + 1] or None in outdoor[a:b + 1]:
+                continue
+            hours = (b - a) * step / 60.0
+            diff = (sum(temps[a:b + 1]) - sum(outdoor[a:b + 1])) / (b - a + 1)
+            if abs(diff) < 10:
+                continue
+            rate = (temps[a] - temps[b]) / (hours * diff)
+            if diff > 0:
+                loss.append(rate)
+            else:
+                gain.append(rate)
         drift[zone_name] = {
-            "heat_loss": round(loss_p25 * 1000, 1),  # milli-°F/h per °F delta (easier to read)
-            "heat_gain": round(gain_p25 * 1000, 1),
-            "loss_samples": len(heat_loss_rates),
-            "gain_samples": len(heat_gain_rates),
-            "sensor_step": round(min_step, 2),
-            "window_intervals": window,
+            "heat_loss": round(max(0, _median(loss)) * 1000, 1) if len(loss) >= 5 else 0,  # 1/1000 per hour
+            "heat_gain": round(max(0, _median(gain)) * 1000, 1) if len(gain) >= 5 else 0,
+            "loss_samples": len(loss),
+            "gain_samples": len(gain),
         }
-
+        task.sleep(0)  # let Home Assistant breathe between rooms
     return drift
 
 
+def _drop_after(rate_milli, hours, diff):
+    """°F lost in `hours` at an indoor-outdoor difference that shrinks as the room cools."""
+    return diff * (1 - 2.718281828 ** (-rate_milli / 1000.0 * hours))
+
+
 def _update_drift_sensors(drift):
-    """Publish drift rate sensors showing estimated overnight temp drop."""
+    """Publish each room's temperature drop over 8 h without heat."""
     if not drift:
         return
-    OVERNIGHT_HOURS = 8
     outdoor = _outdoor_temp()
-
-    # Compute overnight drop for each zone (active + passive)
-    drops = {}
+    worst_zone = ""
+    worst = 0
     for z, d in drift.items():
-        rate = d["heat_loss"] / 1000.0  # convert m°F/h/°F back to °F/h/°F
-        zone = ZONES.get(z) or PASSIVE_ZONES.get(z)
-        indoor = _float(zone["temp_sensor"]) if zone else None
-        if indoor is not None and outdoor is not None and rate > 0:
-            diff = abs(indoor - outdoor)
-            drop = round(rate * OVERNIGHT_HOURS * diff, 1)
-        else:
-            drop = round(rate * OVERNIGHT_HOURS * 40, 1)  # assume 40°F diff as fallback
-        drops[z] = drop
-
-    ranked = sorted(drops.items(), key=lambda x: x[1], reverse=True)
-    worst_zone = ranked[0][0] if ranked else ""
-    avg_drop = sum([v for v in drops.values()]) / len(drops) if drops else 0
-
+        if d["heat_loss"] > worst:
+            worst_zone, worst = z, d["heat_loss"]
     for z, d in drift.items():
         display = z.replace("_", " ").title()
-        drop = drops.get(z, 0)
-        if drop == 0:
+        zone = ZONES.get(z) or PASSIVE_ZONES.get(z)
+        indoor = _float(zone["temp_sensor"]) if zone else None
+        tonight = None
+        if indoor is not None and outdoor is not None and d["heat_loss"]:
+            tonight = round(_drop_after(d["heat_loss"], 8, indoor - outdoor), 1)
+        if not d["heat_loss"]:
             label = "No data"
             icon = "mdi:help-circle"
-        elif z == worst_zone and len(drift) > 1:
-            label = f"~{drop}°F/night (leakiest)"
-            icon = "mdi:thermometer-alert"
-        elif drop > avg_drop * 1.2:
-            label = f"~{drop}°F/night"
-            icon = "mdi:thermometer-minus"
         else:
-            label = f"~{drop}°F/night"
+            label = f"~{_drop_after(d['heat_loss'], 8, HEAT_LOSS_REF_DIFF):.0f}°F"
             icon = "mdi:thermometer-check"
+            if z == worst_zone and len(drift) > 1:
+                label = label + " (fastest)"
+                icon = "mdi:thermometer-alert"
         state.set(f"sensor.keenect_drift_{z}", label, {
-            "friendly_name": f"{display} Overnight Drop",
+            "friendly_name": f"{display} 8 h drop without heat",
             "icon": icon,
-            "overnight_drop": drop,
+            "drop_at_current_outdoor": tonight,
             "heat_loss_rate": d["heat_loss"],
             "heat_gain_rate": d["heat_gain"],
-            "sensor_step": d.get("sensor_step", 0),
-            "window_intervals": d.get("window_intervals", 1),
+            "samples": d["loss_samples"] + d["gain_samples"],
         })
-
-    state.set("sensor.keenect_drift", f"{len(drift)} zones", {
-        "friendly_name": "Overnight Heat Loss",
+    state.set("sensor.keenect_drift", f"{len(drift)} rooms", {
+        "friendly_name": "8 h drop without heat",
         "icon": "mdi:home-thermometer",
-        "zones": {z: {"overnight_drop": drops.get(z, 0), **d} for z, d in drift.items()},
+        "reference": f"{HEAT_LOSS_REF_DIFF}°F warmer inside than outside",
+        "zones": drift,
     })
 
 
@@ -4612,110 +4688,111 @@ def daily_drift_analysis():
         log.error(f"keenect: daily_drift_analysis crashed: {e}")
 
 
-def _detect_anomalies():
-    """Check each zone for temperature moving wrong direction while HVAC active.
-    Returns (anomalies, unchecked): unchecked = demanding zones whose history
-    could not be read or was too short, so the caller can say "No data"
-    instead of "OK" (2.6.19)."""
-    if not _st.get("hvac_on"):
-        return [], []
-    mode = _hvac_mode()
-    if mode not in ("HEAT", "COOL"):
-        return [], []
-
-    anomalies = []
+def _check_sensor_jumps(now):
+    """Rooms whose sensor moved more than a room can. Returns zones without history."""
     unchecked = []
     for zone_name, zone in ZONES.items():
-        sensor = zone["temp_sensor"]
-        current_temp = _float(sensor)
-        if current_temp is None:
-            continue
-
-        sp_key = (
-            f"input_number.{zone_name}_heat_setpoint" if mode == "HEAT"
-            else f"input_number.{zone_name}_cool_setpoint"
-        )
-        setpoint = _float(sp_key)
-        if setpoint is None:
-            continue
-
-        # Only check zones that are demanding (not yet satisfied)
-        if mode == "HEAT" and current_temp >= setpoint:
-            continue
-        if mode == "COOL" and current_temp <= setpoint:
-            continue
-
         try:
-            temps = [v for v in _history_series(sensor, ANOMALY_WINDOW, 5) if v is not None]
+            temps = [v for v in _history_series(zone["temp_sensor"], 30, 5) if v is not None]
         except Exception as e:
             log.warning(f"keenect: anomaly history query failed for {zone_name}: {e}")
+            temps = []
+        if len(temps) < 4 or _float(zone["temp_sensor"]) is None:
             unchecked.append(zone_name)
             continue
-        if len(temps) < 4:
-            unchecked.append(zone_name)
+        change = temps[-1] - temps[-4]
+        if abs(change) >= SENSOR_JUMP_F:
+            _st["sensor_jumps"][zone_name] = {"at": now, "change": round(change, 1)}
+    for zn in list(_st["sensor_jumps"].keys()):
+        if now - _st["sensor_jumps"][zn]["at"] > SENSOR_JUMP_SHOW:
+            _st["sensor_jumps"].pop(zn, None)
+    return unchecked
+
+
+def _detect_anomalies(now):
+    """Returns (anomalies, unchecked): what is wrong now, and what could not be
+    looked at, so the page never says OK about something nobody checked."""
+    found = []
+    unchecked = _check_sensor_jumps(now)
+    for zn, jump in _st["sensor_jumps"].items():
+        found.append({"zone": zn, "kind": "sensor",
+                      "issue": f"sensor jumped {jump['change']:+.1f}°F in 15 min"})
+    for zone_name, zone in ZONES.items():
+        for vent_id in zone.get("vents", []):
+            label = _state_or_none(f"sensor.keenect_vent_real_{_vent_suffix(vent_id)}")
+            if vent_id in _st["vent_fault"] or label in ("OFFLINE", "STUCK"):
+                found.append({"zone": zone_name, "kind": "vent",
+                              "issue": f"vent {label if label in ('OFFLINE', 'STUCK') else 'not answering'}"})
+    if not _st["hvac_on"]:
+        return found, unchecked
+    on_min = (now - _st["last_hvac_on_time"]) / 60.0 if _st["last_hvac_on_time"] else 0
+    mode = _hvac_mode()
+    for zone_name, tr in _st["eta_track"].items():
+        zone = ZONES.get(zone_name)
+        temp = _float(zone["temp_sensor"]) if zone else None
+        minutes = (now - tr["t"]) / 60.0
+        if temp is None or tr["op"] not in ("HEATING", "COOLING") or min(minutes, on_min) < NOT_WARMING_MIN:
             continue
-
-        # Compare first half avg vs second half avg
-        mid = len(temps) // 2
-        first_avg = sum(temps[:mid]) / mid
-        second_avg = sum(temps[mid:]) / (len(temps) - mid)
-        trend = round(second_avg - first_avg, 1)
-
-        zone_display = zone_name.replace("_", " ").title()
-        if mode == "HEAT" and trend < -ANOMALY_THRESHOLD:
-            anomalies.append({
-                "zone": zone_display,
-                "issue": f"Temp dropping {abs(trend)}°F while heating",
-                "current": round(current_temp, 1),
-                "setpoint": int(setpoint),
-                "trend": trend,
-            })
-        elif mode == "COOL" and trend > ANOMALY_THRESHOLD:
-            anomalies.append({
-                "zone": zone_display,
-                "issue": f"Temp rising {trend}°F while cooling",
-                "current": round(current_temp, 1),
-                "setpoint": int(setpoint),
-                "trend": trend,
-            })
-
-    return anomalies, unchecked
-
-
-@time_trigger("cron(*/10 * * * *)")
-def check_anomalies():
-    """Periodic anomaly detection from HA recorder temperature trends."""
+        gained = temp - tr["temp"] if tr["op"] == "HEATING" else tr["temp"] - temp
+        if gained < NOT_WARMING_F:
+            verb = "warming" if tr["op"] == "HEATING" else "cooling"
+            found.append({"zone": zone_name, "kind": "room", "issue": f"not {verb} after {minutes:.0f} min"})
     try:
-        anomalies, unchecked = _detect_anomalies()
-        if anomalies:
-            summary = "; ".join([f"{a['zone']}: {a['issue']}" for a in anomalies])
-            icon = "mdi:alert-circle"
-        elif unchecked:
-            summary = "No data"  # couldn't check: never report that as OK
-            icon = "mdi:help-circle"
+        dp = _median([v for v in _history_series(PRESSURE_DELTA_ENTITY, 5, 1) if v is not None])
+    except Exception as e:
+        log.warning(f"keenect: anomaly pressure query failed: {e}")
+        dp = None
+    if dp is None or _float(PRESSURE_DELTA_ENTITY) is None:
+        unchecked.append("duct pressure")
+    elif dp >= STRAIN_PRESSURE_HPA:
+        found.append({"zone": "furnace", "kind": "furnace", "issue": f"duct pressure {dp:.1f} hPa"})
+    if mode == "HEAT" and on_min >= NO_HIGH_FIRE_MIN:
+        stage = _state_or_none(FURNACE_STAGE_ENTITY)
+        if stage == "Low":
+            found.append({"zone": "furnace", "kind": "furnace", "issue": f"still on low heat after {on_min:.0f} min"})
+        elif stage != "High":
+            unchecked.append("furnace stage")
+    return found, unchecked
+
+
+def _state_or_none(entity_id):
+    try:
+        return state.get(entity_id)
+    except NameError:
+        return None
+
+
+@time_trigger("cron(*/5 * * * *)")
+def check_anomalies():
+    """Look for problems every 5 minutes, furnace running or not."""
+    try:
+        now = time_mod.time()
+        if not _enabled():
+            found, unchecked, summary = [], ["everything"], "Not checking (keenect is off)"
         else:
-            summary = "OK"
-            icon = "mdi:check-circle"
-        state.set("sensor.keenect_anomalies", summary, {
+            found, unchecked = _detect_anomalies(now)
+            names = [z.replace("_", " ") for z in unchecked]
+            if found:
+                summary = "; ".join([f"{a['zone'].replace('_', ' ')}: {a['issue']}" for a in found])
+            elif unchecked:
+                summary = f"Not checking: {', '.join(names)}"
+            else:
+                summary = "OK"
+        icon = "mdi:alert-circle" if found else ("mdi:help-circle" if unchecked else "mdi:check-circle")
+        state.set("sensor.keenect_anomalies", summary[:250], {
             "friendly_name": "HVAC Anomalies",
             "icon": icon,
-            "anomalies": anomalies,
-            "unchecked_zones": unchecked,
+            "anomalies": found,
+            "unchecked": unchecked,
         })
-        if anomalies:
-            for a in anomalies:
-                log.warning(
-                    f"keenect: ANOMALY - {a['zone']}: {a['issue']} "
-                    f"(current={a['current']}°F, setpoint={a['setpoint']}°F)"
-                )
-            msg = "\n".join([
-                f"**{a['zone']}**: {a['issue']} "
-                f"(current {a['current']}°F, setpoint {a['setpoint']}°F)"
-                for a in anomalies
-            ])
+        # Vents have their own phone alerts; a bell for the rest.
+        bell = [a for a in found if a["kind"] != "vent"]
+        if bell:
+            for a in bell:
+                log.warning(f"keenect: ANOMALY - {a['zone']}: {a['issue']}")
             persistent_notification.create(
                 title="HVAC Anomaly Detected",
-                message=msg,
+                message="\n".join([f"**{a['zone'].replace('_', ' ')}**: {a['issue']}" for a in bell]),
                 notification_id="keenect_anomaly",
             )
         else:
