@@ -1,0 +1,50 @@
+# Furnace stage: Off / Low / High (display only, controls nothing)
+#
+# The Lennox G61MPV gets one heat wire (W), so its own board moves from low to
+# high fire on a timer (DIP switch 2: 10 min, or 15). Nothing reports the stage,
+# but the supply air shows it: it levels off on low fire, then climbs again.
+# Measured 2026-12-16..26: the step came 9.7-11.0 min after heat-on in all 134
+# cycles of 13+ min.
+#
+# While heating, one supply reading is kept every 30 s. When the last 90 s climb
+# clearly more than the 90 s before, the stage becomes High and stays High until
+# the heat goes off. High therefore shows about 1-2 min after the real switch.
+# (A vent opening or closing can bump the supply air ~2 F; the real step is ~6 F in 90 s.)
+# Heat on for 15+ min and still Low = the furnace did not reach high fire.
+# Controller offline: the last stage is kept for 5 min, then Unknown until heat is next off.
+template:
+  - triggers:
+      - trigger: state
+        entity_id: switch.hvac_controller_heat
+        to: ["on", "off"]
+      - trigger: time_pattern
+        seconds: "/30"
+    sensor:
+      - name: "Furnace Stage"
+        unique_id: hvac_furnace_stage
+        icon: >-
+          {{ {'High': 'mdi:fire', 'Low': 'mdi:fire-circle'}.get(this.state, 'mdi:fire-off') }}
+        state: >-
+          {% set heat = states('switch.hvac_controller_heat') %}
+          {% set s = this.attributes.get('samples') or [] %}
+          {% set now_t = states('sensor.hvac_controller_supply_temperature') | float(none) %}
+          {% if heat == 'off' %}Off
+          {% elif heat != 'on' %}
+            {{ this.state if this.state in ['Off', 'Low', 'High']
+               and (now() - states.switch.hvac_controller_heat.last_changed).total_seconds() < 300 else 'Unknown' }}
+          {% elif this.state == 'Unknown' %}Unknown
+          {% elif this.state == 'High' %}High
+          {% elif s | length >= 6 and now_t is not none
+                and (now_t - s[-3]) - (s[-3] - s[-6]) >= 2 and now_t - s[-3] >= 3 %}High
+          {% else %}Low{% endif %}
+        attributes:
+          heat_on_since: >-
+            {% if is_state('switch.hvac_controller_heat', 'off') %}{{ none }}
+            {% else %}{{ this.attributes.get('heat_on_since') or now().isoformat(timespec='seconds') }}{% endif %}
+          samples: >-
+            {% set t = states('sensor.hvac_controller_supply_temperature') | float(none) %}
+            {% set since = this.attributes.get('heat_on_since') %}
+            {% if is_state('switch.hvac_controller_heat', 'on') and this.state == 'Low' and t is not none
+                  and since and (now() - as_datetime(since)).total_seconds() >= 360 %}
+              {{ ((this.attributes.get('samples') or []) + [t | round(2)])[-6:] }}
+            {% else %}{{ [] }}{% endif %}
