@@ -253,10 +253,6 @@ views:
                 name: Heat Runtime Today
               - entity: sensor.hvac_heat_runtime_monthly
                 name: Heat Runtime Month
-              - entity: sensor.hvac_cool_cost_daily
-                name: Today Cooling
-              - entity: sensor.hvac_cool_cost_monthly
-                name: This Month Cooling
               - entity: sensor.hvac_cool_runtime_daily
                 name: Cool Runtime Today
               - entity: sensor.hvac_cool_runtime_monthly
@@ -368,8 +364,6 @@ views:
         entities:
           - entity: sensor.hvac_cool_runtime_daily
             name: Cool Hours
-          - entity: sensor.hvac_cool_cost_daily
-            name: Cool Cost ($)
 
   - title: Config
     path: config
@@ -717,8 +711,6 @@ views:
             name: Gas $/therm
           - entity: input_number.ac_wattage
             name: AC Wattage
-          - entity: sensor.current_electric_rate
-            name: Electric $/kWh
 
       # Add zone guidance
       - type: markdown
@@ -865,14 +857,20 @@ views:
       - type: custom:apexcharts-card
         header:
           show: true
-          title: "Supply / Return Pressure"
+          title: "Supply / Return Pressure (hPa)"
         graph_span: 24h
         series:
           - entity: sensor.hvac_controller_supply_pressure
             name: "Supply"
+            unit: hPa
+            float_precision: 1
+            transform: "return x * 68.9476;"
             stroke_width: 2
           - entity: sensor.hvac_controller_return_pressure
             name: "Return"
+            unit: hPa
+            float_precision: 1
+            transform: "return x * 33.8639;"
             stroke_width: 2
 
       - type: entities
