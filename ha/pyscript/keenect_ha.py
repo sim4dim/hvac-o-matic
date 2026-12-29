@@ -6,6 +6,20 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.8.4 — fixes from two outside reviews (2026-12-29):
+- HA loses the ESP32 while MQTT still works: the heartbeat is held after
+  RELAYS_LOST_SECONDS, so the backup thermostat takes over. Before, heat that was
+  on stayed on without end, and heat that was off could not start.
+- HEAT<->COOL within MIN_RUN_TIME of a start: the old mode is switched off once
+  that time is over, also while a room calls in the new mode.
+- The heartbeat never asks for heat or cool that the selected mode does not allow.
+  OFF chosen while HA had lost the ESP32 kept sending heat:true over MQTT.
+- OFF closes the vents after the blower delay, not at once, and not before the
+  shutoff worked. A reload during that delay no longer closes them early either.
+- Bypass caused by crashing evals is retried (CRASH_RETRY_SECONDS, doubling up to
+  CRASH_RETRY_MAX). It used to last until a reload, even with the error gone.
+- A vent command waiting for its retry is dropped once keenect is disabled.
+
 Version: 2.8.3 — ETA to Start needs ETA_TREND_SETTLE_MIN since the room's turning
 point before it shows a time (2026-12-27). A sensor that flicked up one 0.2 F step
 and back looked like fast cooling: "~15 min" for a room 2 F above its setpoint.
@@ -729,6 +743,10 @@ SENSOR_FAIL_NEUTRAL = 10    # consecutive None readings before moving vents to n
 
 # Loss-of-control detection (2.6.23)
 EVAL_STALE_SECONDS = 180     # no completed eval for this long -> stop the heartbeat
+CRASH_RETRY_SECONDS = 900    # crashed evals led to bypass: first retry after this long
+CRASH_RETRY_MAX = 14400      # the wait doubles after each retry, up to this
+RELAYS_LOST_SECONDS = 120    # HA cannot reach the furnace relays this long -> same
+BYPASS_ASSUMED_SECONDS = 330 # heartbeat held this long -> the ESP32 is in bypass (its limit: 300)
 TEMPS_LOST_SECONDS = 300     # every zone temp missing this long -> stop the heartbeat
 AIRFLOW_GRACE_SECONDS = 60   # calling zone without a confirmed-open vent -> guard acts
 # Heating: the guard acts only beyond these. The ESP32 cuts the heat at 160°F / 10 hPa.
@@ -923,9 +941,13 @@ _st = {
     # Loss-of-control detection (2.6.23)
     "last_eval_ok": time_mod.time(),  # last completed eval (load time = grace period)
     "eval_crash_count": 0,      # consecutive crashed periodic evals
+    "crash_retry_at": None,     # in bypass after crashed evals: when to try again
+    "crash_retry_wait": CRASH_RETRY_SECONDS,
     "gw_lost_since": None,      # GW1000_ALIVE_ENTITY unavailable since
     "temps_lost_since": None,   # every zone temperature missing since
+    "relays_lost_since": None,  # furnace relays unavailable in HA since
     "heartbeat_held": False,
+    "heartbeat_held_since": None,
     "heartbeat_unretained": False,  # old retained heartbeat deleted from the broker
     "bypass_since": None,       # ESP32 bypass engaged since
     "airflow_bad_since": None,  # calling zones without a confirmed-open vent since
@@ -1169,6 +1191,9 @@ def _bypass_active():
         s = None
     if s == "on":
         return True
+    held = _st["heartbeat_held_since"]
+    if s != "off" and held is not None and time_mod.time() - held >= BYPASS_ASSUMED_SECONDS:
+        return True  # HA cannot see it, but the ESP32 got no heartbeat
     return _st["bypass_since"] is not None and s != "off"
 
 
@@ -1736,6 +1761,8 @@ def _deliver_vent_tries(vent_id, level, gen, delays):
             task.sleep(delay)
         if _st["vent_gen"].get(vent_id) != gen:
             return
+        if delay and not (_enabled() or _bypass_active()):
+            break  # disabled meanwhile: retry_vent_faults() asks, but does not move it
         problem = _try_vent(vent_id, level)
         if _st["vent_gen"].get(vent_id) != gen:
             return
@@ -2826,6 +2853,22 @@ def _eval_master():
         _st["last_eval_ok"] = time_mod.time()
 
 
+def _crash_retry_due(now):
+    """In bypass after crashed evals: True when it is time to try control again.
+    That resumes the heartbeat, which ends the bypass. If evals still crash, the
+    heartbeat stops again and the next wait is twice as long."""
+    if _st["crash_retry_at"] is None:
+        _st["crash_retry_at"] = now + _st["crash_retry_wait"]
+        return False
+    if now < _st["crash_retry_at"]:
+        return False
+    log.warning("keenect: evaluations crashed before this bypass - trying control again")
+    _st["crash_retry_at"] = None
+    _st["crash_retry_wait"] = min(_st["crash_retry_wait"] * 2, CRASH_RETRY_MAX)
+    _st["eval_crash_count"] = 0
+    return True
+
+
 def _eval_master_pass():
     """One evaluation. Returns True if it completed, False if it was debounced
     or proves nothing about health; a crash propagates to the caller."""
@@ -2840,8 +2883,8 @@ def _eval_master_pass():
         _save_if_changed()
         # If evals were crashing before bypass, this early return does not show
         # they work again. Reporting healthy would end the bypass and put the
-        # broken loop back in charge, over and over.
-        return _st["eval_crash_count"] < 3
+        # broken loop back in charge, over and over. So retry only now and then.
+        return _st["eval_crash_count"] < 3 or _crash_retry_due(time_mod.time())
 
     if _st["bypass_since"] is not None:
         # Bypass ended: close the vents after the usual blower spin-down delay.
@@ -2995,6 +3038,9 @@ def _eval_master_pass():
             return True
         if _st["recirc_active"]:
             _stop_recirc("Zone demand")
+        if _st["hvac_on"] and _st["main_state"] == {"HEAT": "COOLING", "COOL": "HEATING"}.get(mode):
+            # Mode changed during the minimum run, which refused the shutoff then.
+            _hvac_turn_off()
         if not _st["hvac_on"]:
             log.info(f"keenect: activating HVAC for {demanding} zones")
             _hvac_turn_on()
@@ -3060,6 +3106,8 @@ def _eval_master_pass():
     _update_status()
     _save_if_changed()
     _st["eval_crash_count"] = 0
+    _st["crash_retry_at"] = None
+    _st["crash_retry_wait"] = CRASH_RETRY_SECONDS
     return True
 
 
@@ -3890,7 +3938,9 @@ def on_startup():
             # Close all vents if IDLE after eval — if zones are IDLE→IDLE after restart,
             # _apply_zone_vents won't fire any vent commands, leaving vents
             # at whatever physical position they were in before restart.
-            if not _st["hvac_on"] and not _st["recirc_active"]:
+            # Not while the blower delay is pending: its timer closes them.
+            pending = _st["hvac_off_time"] is not None and not _st["vents_closed_after_off"]
+            if not _st["hvac_on"] and not _st["recirc_active"] and not pending:
                 if not _circ_enabled() and _all_idle():
                     log.info("keenect: startup - all idle, closing all vents")
                     _close_all_vents()
@@ -4057,8 +4107,11 @@ def on_mode_change(**kwargs):
         log.info(f"keenect: HVAC mode -> {mode}")
         if mode == "OFF":
             if _st["hvac_on"]:
+                # Starts the vent closure delay. If the push fails, hvac_on stays
+                # True: the vents stay open and _eval_master retries.
                 _hvac_turn_off()
-            _close_all_vents()
+            elif _st["vents_closed_after_off"]:
+                _close_all_vents()  # else the closure timer does it
             _save_if_changed()
         else:
             # Mode changed (HEAT<->COOL): turn off first if running in the other mode
@@ -4848,6 +4901,17 @@ def check_anomalies():
 
 def _heartbeat_hold_reason(now):
     """Why the ESP32 should stop trusting keenect, or None if all is well."""
+    try:
+        relay = state.get(HEAT_SWITCH_ENTITY)
+    except Exception:
+        relay = None
+    if relay in ("unavailable", "unknown", None):
+        if _st["relays_lost_since"] is None:
+            _st["relays_lost_since"] = now
+        if now - _st["relays_lost_since"] >= RELAYS_LOST_SECONDS:
+            return "Home Assistant cannot reach the furnace controller"
+    else:
+        _st["relays_lost_since"] = None
     age = now - _st["last_eval_ok"]
     if age > EVAL_STALE_SECONDS:
         return f"no completed evaluation for {age / 60:.0f} min"
@@ -4876,6 +4940,7 @@ def keenect_heartbeat():
         log.error(f"keenect: heartbeat held - {reason}")
         if not _st["heartbeat_held"]:
             _st["heartbeat_held"] = True
+            _st["heartbeat_held_since"] = time_mod.time()
             try:
                 persistent_notification.create(
                     title="Keenect: NOT IN CONTROL",
@@ -4887,15 +4952,18 @@ def keenect_heartbeat():
         return
     if _st["heartbeat_held"]:
         _st["heartbeat_held"] = False
+        _st["heartbeat_held_since"] = None
         log.warning("keenect: heartbeat resumed")
         try:
             persistent_notification.dismiss(notification_id="keenect_heartbeat_held")
         except Exception:
             pass
+    mode = _hvac_mode()
     payload = json_mod.dumps({
-        # Never ask for heat/cool while disabled, whatever main_state says.
-        "heat": enabled and _st.get("main_state") == "HEATING",
-        "cool": enabled and _st.get("main_state") == "COOLING",
+        # Never ask for heat/cool while disabled or in another mode, whatever
+        # main_state says: it stays HEATING when the shutoff could not be sent.
+        "heat": enabled and _st.get("main_state") == "HEATING" and mode not in ("OFF", "COOL"),
+        "cool": enabled and _st.get("main_state") == "COOLING" and mode not in ("OFF", "HEAT"),
         "fan": (enabled and _st.get("hvac_on", False)) or _st.get("recirc_active", False) or _circ_enabled(),
     }, separators=(',', ':'))
     # Not retained (2.6.23): the broker used to replay the last heartbeat to an

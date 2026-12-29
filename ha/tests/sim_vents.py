@@ -5,7 +5,7 @@
 
 Runs in a few seconds and talks to nothing. Exit code 1 if a check fails.
 """
-import ast, heapq, sys, threading, types
+import ast, heapq, json, sys, threading, types
 from pathlib import Path
 
 SRC = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).parents[1] / "pyscript/keenect_ha.py")
@@ -613,12 +613,194 @@ def eta_to_start(s):
     check("right after a run, speed known: a time", got == "~1 h", got)
 
 
+def real(s, *names):
+    """Put back functions of keenect that Sim replaces."""
+    for n in ast.parse(SRC.read_text().replace("await ", "")).body:
+        if isinstance(n, ast.FunctionDef) and n.name in names:
+            n.decorator_list = []
+            exec(compile(ast.Module([n], []), str(SRC), "exec"), s.g)
+
+
+def heartbeats(s, every=60):
+    """Record (time, payload) of every heartbeat sent."""
+    out = []
+    s.g["_zone_temp"] = lambda z: 64.0
+    s.g["mqtt"] = types.SimpleNamespace(
+        publish=lambda topic, payload, **k: payload and out.append((s.c.now, json.loads(payload))))
+    s.every(every, "keenect_heartbeat", 5)
+    return out
+
+
+def mode_off(s):
+    """30. OFF chosen while heating, ESP32 reachable, then not reachable by HA"""
+    for api in (True, False):
+        s = Sim(); real(s, "_hvac_turn_off", "_hvac_push"); out = heartbeats(s)
+        get, up = s.g["state"].get, [True]
+        s.g["state"].get = lambda e: (get(e) if not str(e).startswith("switch.hvac_controller")
+                                      else "on" if up[0] else "unavailable")
+        s.temps["gene"] = "HEATING"; s.c.run(600)
+        check("heat asked for while heating", out[-1][1]["heat"])
+        up[0] = api; s.mode = s.states["input_select.hvac_mode"] = "OFF"; s.temps["gene"] = "IDLE"; t = s.c.now
+        s.c.spawn(s.g["on_mode_change"]); s.c.run(170)
+        after = [p for x, p in out if x > t]
+        check("no heat asked for after OFF", after and not any(p["heat"] or p["cool"] for p in after), after)
+        check("vent still open during blower spin-down", s.v("gene").level == 100, s.v("gene").level)
+        if not api:
+            s.c.run(600)
+            check("vent stays open until the shutoff works", s.v("gene").level == 100, s.v("gene").level)
+            up[0] = True; s.c.run(180)
+            check("still open in the delay after that", s.v("gene").level == 100, s.v("gene").level)
+        s.c.run(60)
+        check("closed after the delay", s.v("gene").level == 0, s.v("gene").level)
+        check("no crashes", not s.crashes, s.crashes[:2])
+
+
+def crash_recovery(s):
+    """31. Crashing evaluations lead to bypass; control comes back once they work"""
+    def run(bad_for, total):
+        s = Sim(); out = heartbeats(s); start, ev = s.c.now, []
+
+        def track():
+            if 300 <= s.c.now - start < 300 + bad_for:
+                raise RuntimeError("test")
+        s.g["_track_cost"] = track
+
+        def esp():
+            s.c.at(s.c.now + 30, esp)
+            age = s.c.now - (out[-1][0] if out else start)
+            if s.bypass != (age > 300 if not s.bypass else age > 35):
+                s.bypass = not s.bypass
+                ev.append((round(s.c.now - start), s.bypass))
+        s.c.at(s.c.now + 20, esp)
+        s.c.run(total)
+        return s, ev
+    s, ev = run(540, 7200)
+    check("bypass, then back in control within 20 min", len(ev) == 2 and ev[1][0] - ev[0][0] < 1200 and not s.bypass, ev)
+    check("wait back to normal", s.st["crash_retry_wait"] == s.g["CRASH_RETRY_SECONDS"], s.st["crash_retry_wait"])
+    s, ev = run(1e9, 86400)
+    on = sum(b - a for (a, x), (b, _) in zip(ev, ev[1:] + [(86400, None)]) if x)
+    check("still broken after a day: few retries, backup thermostat in charge > 90%",
+          3 <= len([1 for e in ev if not e[1]]) <= 10 and on > 0.9 * 86400, (ev, on))
+
+
+def reload_after_heat(s):
+    """32. Script reload 20 s after heat off, and one while idle with a vent left open"""
+    for pending in (True, False):
+        s = Sim(); s.c.run(30); s.temps["gene"] = "HEATING"; s.c.run(600); s.temps["gene"] = "IDLE"
+        while s.st["hvac_on"]:
+            s.c.run(1)
+        off = s.c.now; s.c.run(20)
+        ot = s.st["hvac_off_time"] if pending else None
+        for f in ("_build_user_cache _populate_dropdowns _restore_zone_selects _load_zone_config _build_derived_maps "
+                  "_restore_setpoint_log _restore_vent_health_state _restore_saved_setpoints_state _restore_cost_state "
+                  "_restore_rejoin_times _restore_eta_learned _update_setpoint_log_sensor _update_cost_sensors "
+                  "_check_consistency _learn_drift_rates").split():
+            s.g[f] = lambda *a, **k: None
+        s.g["_float"] = lambda e, d=None: d
+        s.g["_load_state"] = lambda: s.st.update(main_state="IDLE", hvac_on=False, hvac_off_time=ot,
+                                                 vents_closed_after_off=not pending)
+        s.states["switch.hvac_controller_cool"] = "off"
+        for z in s.g["ZONES"]:
+            s.states[f"input_boolean.away_{z}"] = "off"
+        s.c.spawn(s.g["on_startup"]); s.c.run(off + 170 - s.c.now)
+        want = 100 if pending else 0
+        check(f"{'delay pending: open until it ends' if pending else 'no delay pending: closed at once'}",
+              s.v("gene").level == want, s.v("gene").level)
+        s.c.run(60)
+        check("closed in the end", s.v("gene").level == 0, s.v("gene").level)
+        check("no crashes", not s.crashes, s.crashes[:2])
+
+
+def disabled_mid_retry(s):
+    """33. Disabled while a failed vent command waits for its retry"""
+    s.c.run(60); v = s.v("gene"); v.reach = False
+    s.g["_set_vent"]("gene", 100); s.c.run(2); n = len(v.sends)
+    check("first try was sent", n >= 1, v.sends)
+    s.enabled = False; v.reach = True; s.c.run(700)
+    check("no command after disabling", len(v.sends) == n and v.level == 0, v.sends)
+    check("fault cleared by asking", not s.st["vent_fault"], s.st["vent_fault"])
+
+
+def esp32(s, out):
+    """The ESP32's side: bypass after 5 min without a heartbeat, else it obeys.
+    s.relay = [heat, cool]; HA sees it only while s.api is True."""
+    s.relay, s.api, s.esp_bypass, seen, start = [False, False], True, False, [0], s.c.now
+    get = s.g["state"].get
+
+    def see(e):
+        if str(e).startswith("switch.hvac_controller"):
+            on = {"heat": s.relay[0], "cool": s.relay[1], "bypass": s.esp_bypass}.get(str(e)[22:], False)
+            return "unavailable" if not s.api else "on" if on else "off"
+        return get(e)
+    s.g["state"].get = see
+
+    def push(entity_id, on):
+        if entity_id[22:] in ("heat", "cool"):
+            s.relay[entity_id.endswith("cool")] = on
+    s.g["switch"] = types.SimpleNamespace(turn_on=lambda entity_id: push(entity_id, True),
+                                          turn_off=lambda entity_id: push(entity_id, False))
+
+    def tick():
+        s.c.at(s.c.now + 5, tick)
+        if len(out) > seen[0]:
+            seen[0] = len(out)
+            if s.esp_bypass:
+                s.esp_bypass = False
+            else:
+                s.relay = [out[-1][1]["heat"], out[-1][1]["cool"]]
+        if not s.esp_bypass and s.c.now - (out[-1][0] if out else start) > 300:
+            s.esp_bypass, s.relay = True, [False, False]
+    s.c.at(s.c.now + 1, tick)
+
+
+def link_lost(s):
+    """34. HA loses the ESP32 but MQTT works: while heating, and while idle; short and long"""
+    def start():
+        s = Sim(); real(s, "_hvac_turn_off", "_hvac_turn_on", "_hvac_push", "_bypass_active"); s.states["input_select.hvac_mode"] = "HEAT"
+        esp32(s, heartbeats(s)); s.c.run(200)
+        return s
+    s = start(); s.temps["gene"] = "HEATING"; s.c.run(600)
+    check("heating", s.relay[0] and s.st["main_state"] == "HEATING")
+    s.api = False; s.temps["gene"] = "IDLE"; s.c.run(600)
+    check("heat off and backup thermostat connected within 10 min", s.esp_bypass and not s.relay[0])
+    s.c.run(60)
+    check("all vents open for it", all(v.level == 100 for v in s.vents.values()), [v.level for v in s.vents.values()])
+    s.c.run(36000); check("still so after 10 h", s.esp_bypass and not s.relay[0])
+    s.api = True; s.c.run(400)
+    check("link back: keenect in control, vents closed", not s.esp_bypass and all(v.level == 0 for v in s.vents.values()))
+    s.temps["gene"] = "HEATING"; s.c.run(60); check("and heats again", s.relay[0])
+    check("no crashes", not s.crashes, s.crashes[:2])
+    s = start(); s.api = False; s.temps["gene"] = "HEATING"; s.c.run(600)
+    check("lost while idle: backup thermostat connected within 10 min", s.esp_bypass)
+    s = start(); s.temps["gene"] = "HEATING"; s.c.run(600); s.api = False; s.c.run(240); s.api = True; s.c.run(120)
+    check("4 min outage: heat goes on, other vents stay closed", s.relay[0] and not s.esp_bypass
+          and [p for _, p in s.v("ben").sends] in ([], [0]), (s.relay, s.v("ben").sends))
+    check("no crashes", not s.crashes, s.crashes[:2])
+
+
+def mode_flip(s):
+    """35. HEAT to COOL and back 90 s after a start, with a room calling in the new mode"""
+    for a, b, i in (("HEAT", "COOL", 0), ("COOL", "HEAT", 1)):
+        s = Sim(); real(s, "_hvac_turn_off", "_hvac_turn_on", "_hvac_push")
+        s.g["_outdoor_temp"], s.g["_cool_lockout_temp"] = lambda: None, lambda: 50
+        esp32(s, heartbeats(s)); s.mode = s.states["input_select.hvac_mode"] = a; s.c.run(30)
+        s.temps["gene"] = a + "ING"; s.c.run(90)
+        check(f"{a} running", s.relay[i])
+        s.mode = s.states["input_select.hvac_mode"] = b; s.temps["gene"], s.temps["ben"] = "IDLE", b + "ING"
+        s.c.spawn(s.g["on_mode_change"]); s.c.run(120)
+        check(f"{a} off within 210 s of its start", not s.relay[i])
+        s.c.run(330)
+        check(f"then {b} runs", s.relay[1 - i] and not s.relay[i], s.relay)
+        check("no crashes", not s.crashes, s.crashes[:2])
+
+
 for f in (normal, lost_pairing, lost_dead, acked_not_moved, stuck_closed, obstructed, dead_sensors,
           one_dead_sensor, bypass, silent, superseded, disabled,
           closes_early, stranger, rejoin_vent_new, limit_survives_restart,
           permit_error, permit_error_open, phone_error,
           strain_other, strain_cooling, hold_basic, hold_warming, hold_open_vent, hold_cold, hold_power_cycle,
-          hold_not_burning, warmup_optional, eta_to_start):
+          hold_not_burning, warmup_optional, eta_to_start,
+          mode_off, crash_recovery, reload_after_heat, disabled_mid_retry, link_lost, mode_flip):
     scenario(f)
 print(f"\n{SRC}: {'all checks passed' if not fails else str(fails) + ' FAILED'}")
 sys.exit(bool(fails))
