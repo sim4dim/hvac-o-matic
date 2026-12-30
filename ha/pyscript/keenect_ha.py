@@ -6,6 +6,20 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.8.7 — fixes from a review of 2.8.4 to 2.8.6 (2026-12-30):
+- The heartbeat is also held when HA has no bypass switch, no relay switch for the
+  current mode, or no valid mode. Each of these could leave the house without heat
+  while the heartbeat kept the backup thermostat away.
+- Link to the ESP32 lost: vents open before the backup thermostat takes over, not
+  1-2 min after.
+- After a bypass the off-time guard starts new (cool 300 s, heat 120 s): the backup
+  thermostat may have run until then.
+- Blower delay: counts from the relay's real stop, survives a start that fails and a
+  reload without a link to the relays, and a silent room's vent waits for it too.
+- HEAT<->COOL stops the old mode at once, like OFF. The heartbeat did that anyway
+  within 60 s, while the vents had already changed.
+- A reload no longer makes a stuck weather station look fresh for 45 min.
+
 Version: 2.8.6 — a silent bedroom sensor is not trusted (2026-12-30):
 - HA keeps the last temperature of a dead GW1000 sensor (37.2°F for 61 h in Nov
   2026), so its room heated without end or never. When the GW1000 has not heard it
@@ -766,7 +780,9 @@ EVAL_STALE_SECONDS = 180     # no completed eval for this long -> stop the heart
 CRASH_RETRY_SECONDS = 900    # crashed evals led to bypass: first retry after this long
 CRASH_RETRY_MAX = 14400      # the wait doubles after each retry, up to this
 RELAYS_LOST_SECONDS = 120    # HA cannot reach the furnace relays this long -> same
-BYPASS_ASSUMED_SECONDS = 330 # heartbeat held this long -> the ESP32 is in bypass (its limit: 300)
+# Heartbeat held this long and HA cannot see the ESP32: act as if it is in bypass. Its
+# limit is 300 s after the last heartbeat, sent 60 s before the hold: vents open first.
+BYPASS_ASSUMED_SECONDS = 210
 TEMPS_LOST_SECONDS = 300     # every zone temp missing this long -> stop the heartbeat
 AIRFLOW_GRACE_SECONDS = 60   # calling zone without a confirmed-open vent -> guard acts
 # Heating: the guard acts only beyond these. The ESP32 cuts the heat at 160°F / 10 hPa.
@@ -1204,6 +1220,14 @@ def _enabled():
     return state.get("input_boolean.keenect_enabled") == "on"
 
 
+def _relay_state(name):
+    """State of an ESP32 switch, or None if HA does not have the entity."""
+    try:
+        return state.get(f"switch.hvac_controller_{name}")
+    except NameError:
+        return None
+
+
 def _bypass_active():
     """True while the ESP32 has handed the furnace to the backup thermostat.
     Once bypass was seen, an unavailable switch still counts as bypass: a dead
@@ -1506,6 +1530,11 @@ def _outdoor_temp():
         if prev is None or abs(val - prev) >= 0.1:
             _st["outdoor_temp_last_value"] = val
             _st["outdoor_temp_last_changed"] = time_mod.time()
+            if prev is None:  # after a reload: HA knows how old the reading is
+                try:
+                    _st["outdoor_temp_last_changed"] = state.get(OUTDOOR_TEMP_ENTITY).last_changed.timestamp()
+                except Exception:
+                    pass
     return val
 
 
@@ -1555,7 +1584,9 @@ def _hvac_turn_on():
         log.info(f"keenect: mode mismatch ({_st['main_state']} -> {mode}), turning off first")
         _hvac_turn_off()
 
-    # Cancel any pending vent closure
+    # Cancel any pending vent closure; a start that fails puts it back
+    pending_off = _st["hvac_off_time"]
+    pending_closed = _st["vents_closed_after_off"]
     _st["hvac_off_time"] = None
     _st["vents_closed_after_off"] = True
 
@@ -1579,6 +1610,8 @@ def _hvac_turn_on():
         if not ok:
             log.error("keenect: HVAC HEAT on push failed, not updating state")
             _st["hvac_on"] = False
+            _st["hvac_off_time"] = pending_off
+            _st["vents_closed_after_off"] = pending_closed
             return
         _st["main_state"] = "HEATING"
     elif mode == "COOL":
@@ -1587,6 +1620,8 @@ def _hvac_turn_on():
         if not ok:
             log.error("keenect: HVAC COOL on push failed, not updating state")
             _st["hvac_on"] = False
+            _st["hvac_off_time"] = pending_off
+            _st["vents_closed_after_off"] = pending_closed
             return
         _st["main_state"] = "COOLING"
     else:
@@ -1599,7 +1634,7 @@ def _hvac_turn_on():
 
 def _hvac_turn_off(emergency=False):
     """Shut down HVAC with proper sequence.
-    emergency=True bypasses min-run check (used when keenect is disabled)."""
+    emergency=True bypasses min-run check (keenect disabled, or mode changed)."""
     # Min-run protection: don't turn off too quickly after turning on
     if not emergency and _st["last_hvac_on_time"] > 0:
         run_elapsed = time_mod.time() - _st["last_hvac_on_time"]
@@ -2929,6 +2964,8 @@ def _eval_master_pass():
         # Bypass ended: close the vents after the usual blower spin-down delay.
         _st["bypass_since"] = None
         log.warning("keenect: bypass ended - resuming vent control")
+        # The backup thermostat may have run until now: guard the next start.
+        _st["last_hvac_off_time"] = time_mod.time()
         if not _circ_enabled():
             _st["hvac_off_time"] = time_mod.time()
             _st["vents_closed_after_off"] = False
@@ -2984,12 +3021,13 @@ def _eval_master_pass():
                 except Exception:
                     pass
             if fc >= SENSOR_FAIL_NEUTRAL:
+                _st["zone_states"][zn] = "IDLE"  # else it shows, and counts as, heating
+            if fc >= SENSOR_FAIL_NEUTRAL and _st["vents_closed_after_off"]:  # not during the blower delay
                 zone = ZONES[zn]
                 fan_vo = zone.get("fan_vo", 30)
                 log.warning(f"keenect: sensor dead - {zn} None {fc}x, moving vent to neutral ({fan_vo})")
                 _set_vent(zn, fan_vo)
                 _st["sensor_fail_parked"] = True
-                _st["zone_states"][zn] = "IDLE"  # else it shows, and counts as, heating
 
     # Emergency: ALL zones returning None while HVAC is on
     if len(none_zones) == len(ZONES) and _st.get("hvac_on"):
@@ -3079,8 +3117,8 @@ def _eval_master_pass():
         if _st["recirc_active"]:
             _stop_recirc("Zone demand")
         if _st["hvac_on"] and _st["main_state"] == {"HEAT": "COOLING", "COOL": "HEATING"}.get(mode):
-            # Mode changed during the minimum run, which refused the shutoff then.
-            _hvac_turn_off()
+            # The shutoff on the mode change did not work: again.
+            _hvac_turn_off(emergency=True)
         if _st["hvac_on"] and _st["main_state"] == "IDLE":
             log.warning("keenect: unfinished HVAC start found, starting again")
             _st["hvac_on"] = False
@@ -3171,8 +3209,12 @@ def _check_vent_closure_timer(now):
     elapsed = now - _st["hvac_off_time"]
     delay = _vent_delay()
     if elapsed >= delay:
+        if _relay_state("heat") == "on" or _relay_state("cool") == "on":
+            return  # the shutoff has not worked yet; the next heartbeat repeats it
         log.info(f"keenect: closing all vents ({elapsed:.0f}s since HVAC off)")
-        _close_all_vents()
+        for zn in ZONES:
+            if _st["sensor_fail_count"].get(zn, 0) < SENSOR_FAIL_NEUTRAL:  # else the next eval parks it
+                _close_zone(zn)
         _st["vents_closed_after_off"] = True
         _st["hvac_off_time"] = None
 
@@ -3879,6 +3921,11 @@ def on_startup():
         else:
             _st["hvac_on"] = False
             _st["main_state"] = "IDLE"
+            if was_main_state in ("HEATING", "COOLING") and not _circ_enabled():
+                # It just stopped, or HA cannot see that it still runs. The next
+                # heartbeat (60 s) stops it, then comes the blower delay.
+                _st["hvac_off_time"] = time_mod.time() + 60
+                _st["vents_closed_after_off"] = False
         was_on = _st["hvac_on"]  # reconciled value — drives the Zigbee-wait gate below
         _st["warmup_start"] = None
         _st["vent_levels"] = {}  # force vent re-sends
@@ -4150,11 +4197,13 @@ def on_relay_change(**kwargs):
     """Minimum run: count from the relay's real start. The ESP32 can end a run by
     itself and start again later. Only off<->on counts, not a lost and regained link."""
     try:
+        change = (str(kwargs.get("old_value")), str(kwargs.get("value")))
+        if change == ("on", "off") and _st["hvac_off_time"] is not None:
+            _st["hvac_off_time"] = time_mod.time()  # blower delay: from the real stop
         running = {"HEATING": "switch.hvac_controller_heat",
                    "COOLING": "switch.hvac_controller_cool"}.get(_st["main_state"])
         if kwargs.get("var_name") != running:
             return
-        change = (str(kwargs.get("old_value")), str(kwargs.get("value")))
         if change == ("off", "on"):
             _st["last_hvac_on_time"] = time_mod.time()
         elif change == ("on", "off"):
@@ -4177,9 +4226,10 @@ def on_mode_change(**kwargs):
                 _close_all_vents()  # else the closure timer does it
             _save_if_changed()
         else:
-            # Mode changed (HEAT<->COOL): turn off first if running in the other mode
-            if _st["hvac_on"]:
-                _hvac_turn_off()
+            # Mode changed (HEAT<->COOL): turn off first if running in the other mode.
+            # Now, not after the minimum run: the new mode moves the vents at once.
+            if _st["hvac_on"] and _st["main_state"] == {"HEAT": "COOLING", "COOL": "HEATING"}.get(mode):
+                _hvac_turn_off(emergency=True)
             _eval_master()
     except Exception as e:
         log.error(f"keenect: on_mode_change crashed: {e}")
@@ -4962,17 +5012,30 @@ def check_anomalies():
         log.error(f"keenect: check_anomalies crashed: {e}")
 
 
+def _control_lost():
+    """What is missing to run the furnace in the current mode, or None."""
+    mode = _hvac_mode()
+    if mode not in ("HEAT", "COOL", "OFF"):
+        return f"the heating mode is {mode}"
+    needed = ["bypass"]
+    if mode == "HEAT" or _st["main_state"] == "HEATING":
+        needed.append("heat")
+    if mode == "COOL" or _st["main_state"] == "COOLING":
+        needed.append("cool")
+    for name in needed:
+        if _relay_state(name) not in ("on", "off"):
+            return f"Home Assistant cannot reach the furnace controller ({name} switch)"
+    return None
+
+
 def _heartbeat_hold_reason(now):
     """Why the ESP32 should stop trusting keenect, or None if all is well."""
-    try:
-        relay = state.get(HEAT_SWITCH_ENTITY)
-    except Exception:
-        relay = None
-    if relay in ("unavailable", "unknown", None):
+    lost = _control_lost()
+    if lost:
         if _st["relays_lost_since"] is None:
             _st["relays_lost_since"] = now
         if now - _st["relays_lost_since"] >= RELAYS_LOST_SECONDS:
-            return "Home Assistant cannot reach the furnace controller"
+            return lost
     else:
         _st["relays_lost_since"] = None
     age = now - _st["last_eval_ok"]
@@ -4999,7 +5062,7 @@ def keenect_heartbeat():
     import subprocess
     enabled = _enabled()
     reason = _heartbeat_hold_reason(time_mod.time())
-    if reason and enabled and _hvac_mode() in ("HEAT", "COOL"):
+    if reason and enabled and _hvac_mode() != "OFF":
         log.error(f"keenect: heartbeat held - {reason}")
         if not _st["heartbeat_held"]:
             _st["heartbeat_held"] = True
@@ -5025,8 +5088,8 @@ def keenect_heartbeat():
     payload = json_mod.dumps({
         # Never ask for heat/cool while disabled or in another mode, whatever
         # main_state says: it stays HEATING when the shutoff could not be sent.
-        "heat": enabled and _st.get("main_state") == "HEATING" and mode not in ("OFF", "COOL"),
-        "cool": enabled and _st.get("main_state") == "COOLING" and mode not in ("OFF", "HEAT"),
+        "heat": enabled and _st.get("main_state") == "HEATING" and mode == "HEAT",
+        "cool": enabled and _st.get("main_state") == "COOLING" and mode == "COOL",
         "fan": (enabled and _st.get("hvac_on", False)) or _st.get("recirc_active", False) or _circ_enabled(),
     }, separators=(',', ':'))
     # Not retained (2.6.23): the broker used to replay the last heartbeat to an
@@ -5056,9 +5119,6 @@ def on_bypass_change(**kwargs):
     try:
         bypass_on = state.get("switch.hvac_controller_bypass") == "on"
         log.info(f"keenect: ESP32 bypass {'engaged' if bypass_on else 'cleared'}")
-        # NOTE: after a brief bypass ends, last_hvac_off_time is unchanged so the
-        # short-cycle cool guard (300s) may delay compressor restart. This is intentional
-        # — bypassing and quickly resuming still counts as a shutoff for cycle protection.
         _eval_master()
     except Exception as e:
         log.error(f"keenect: on_bypass_change crashed: {e}")
