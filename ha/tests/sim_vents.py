@@ -797,8 +797,8 @@ def link_lost(s):
     check("no crashes", not s.crashes, s.crashes[:2])
     s = start(); s.api = False; s.temps["gene"] = "HEATING"; s.c.run(600)
     check("lost while idle: backup thermostat connected within 10 min", s.esp_bypass)
-    s = start(); s.temps["gene"] = "HEATING"; s.c.run(600); s.api = False; s.c.run(240); s.api = True; s.c.run(120)
-    check("4 min outage: heat goes on, other vents stay closed", s.relay[0] and not s.esp_bypass
+    s = start(); s.temps["gene"] = "HEATING"; s.c.run(600); s.api = False; s.c.run(180); s.api = True; s.c.run(120)
+    check("3 min outage: heat goes on, other vents stay closed", s.relay[0] and not s.esp_bypass
           and [p for _, p in s.v("ben").sends] in ([], [0]), (s.relay, s.v("ben").sends))
     check("no crashes", not s.crashes, s.crashes[:2])
 
@@ -1009,7 +1009,7 @@ def control_lost(s):
 def handover_vents(s):
     """42. Link lost while idle: vents are open before the backup thermostat gets the furnace"""
     for mqtt in (True, False):
-        for phase in (0, 13, 31, 47):
+        for phase in range(0, 60, 4):
             s = linked(); s.c.run(phase); s.api, s.mqtt = False, mqtt
             while not s.esp_bypass and s.c.now < 1e12:
                 s.c.run(1)
@@ -1139,6 +1139,44 @@ def lockout_in_pause(s):
     cold[0] = 55.0; s.c.run(60); check("55°F again: runs", s.relay[1])
 
 
+def refused_start(s):
+    """52. The ESP32 refuses a start (off time after a boot HA did not see); the room stops calling"""
+    s = linked(); s.cooldown_until = s.c.now + 120; s.temps["gene"] = "HEATING"; s.c.run(60)
+    check("refused", not s.relay[0]); s.temps["gene"] = "IDLE"; ran = []
+    for _ in range(600):
+        s.c.run(1); ran.append(s.relay[0])
+    check("no heat for nobody afterwards", not any(ran), sum(ran))
+    s = linked(); s.cooldown_until = s.c.now + 120; s.temps["gene"] = "HEATING"; s.c.run(200)
+    check("still calling: heats once the off time is over", s.relay[0])
+
+
+def safety_pause(s):
+    """53. Overheat: 15 min pause, then bypass; the room is satisfied meanwhile"""
+    for api_lost in (False, True):
+        s = linked(); s.temps["gene"] = "HEATING"; s.c.run(600)
+        s.states["binary_sensor.hvac_controller_safety_fault"] = "on"; s.cooldown_until = s.c.now + 1e6; s.set_relay(0, False)
+        s.c.run(40); s.temps["gene"] = "IDLE"; low = []
+        for k in range(1500):
+            s.c.run(1); low.append(min(v.level for v in s.vents.values()))
+            if k == 750 and api_lost:
+                s.api = False
+            if k == 860:
+                s.esp_bypass = True
+        check(f"all vents open through pause and handover{', link lost before it' if api_lost else ''}", min(low) == 100, min(low))
+    s.states["binary_sensor.hvac_controller_safety_fault"] = "off"; s.cooldown_until = 0; s.api, s.esp_bypass = True, False
+    s.temps["gene"] = "HEATING"; s.c.run(300); check("fault cleared: keenect heats", s.relay[0])
+
+
+def cold_snap(s):
+    """54. 51°F to 49°F between the last evaluation and the heartbeat that would restart the AC"""
+    ran = []
+    for at in range(0, 64, 2):
+        s = linked("COOL"); cold = [51.0]; s.g["_lockout_temp"] = lambda: cold[0]
+        s.temps["gene"] = "COOLING"; s.c.run(700); s.cooldown_until = s.c.now + 600; s.set_relay(1, False)
+        s.c.run(598 + at); on = s.relay[1]; cold[0] = 49.0; s.c.run(300); ran.append(s.relay[1] and not on)
+    check("AC does not start at 49°F, whatever the timing", not any(ran), ran)
+
+
 def vents_in_delay(s):
     """51. Real vent logic: vents wait for the blower after a mode change and with a silent room"""
     def start(mode):
@@ -1149,16 +1187,18 @@ def vents_in_delay(s):
         s.temps["gene"] = mode + "ING"; s.c.run(400)
         return s
     for a, b, i in (("HEAT", "COOL", 0), ("COOL", "HEAT", 1)):
-        for lost in (False, True):
+        for lost in (False, True, "entity"):
             s = start(a); check(f"{a} runs", s.relay[i]); s.v("ben").reach = False
-            if lost:
+            if lost == "entity":
+                s.missing = (a.lower(),)
+            elif lost:
                 s.g["switch"].turn_off = lambda entity_id: None
             s.temps["gene"], s.temps["ben"] = "IDLE", b + "ING"; set_mode(s, b); shut = off = 0
             for k in range(175):
                 s.c.run(1); off = 0 if s.relay[i] else off + 1
                 shut += not any(v.level for v in s.vents.values()) and not s.relay[1 - i]  # then _airflow_guard decides
-            check(f"{a}->{b}, new vent unreachable{', off command lost' if lost else ''}: old vent open for the blower", not shut, shut)
-            s.v("ben").reach = True; s.c.run(400)
+            check(f"{a}->{b}, new vent unreachable{f', off command lost ({lost})' if lost else ''}: old vent open for the blower", not shut, shut)
+            s.v("ben").reach = True; s.missing = (); s.c.run(400)
             check(f"then {b} runs with the right vents", s.relay[1 - i] and s.v("ben").level == 100 and s.v("gene").level == 0,
                   (s.relay, s.v("ben").level, s.v("gene").level))
     s = linked(); s.temps["gene"] = "HEATING"; s.c.run(100)
@@ -1177,7 +1217,8 @@ for f in (normal, lost_pairing, lost_dead, acked_not_moved, stuck_closed, obstru
           mode_off, crash_recovery, reload_after_heat, disabled_mid_retry, link_lost, mode_flip,
           entity_missing, cool_lockout, reload_fan, min_run_restart, silent_sensor,
           control_lost, handover_vents, after_bypass, reload_link_down, lost_off_command, failed_start_delay,
-          mode_change_now, stuck_station_reload, failed_stop, lockout_in_pause, vents_in_delay):
+          mode_change_now, stuck_station_reload, failed_stop, lockout_in_pause, vents_in_delay,
+          refused_start, safety_pause, cold_snap):
     scenario(f)
 print(f"\n{SRC}: {'all checks passed' if not fails else str(fails) + ' FAILED'}")
 sys.exit(bool(fails))

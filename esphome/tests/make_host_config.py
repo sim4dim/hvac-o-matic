@@ -62,9 +62,9 @@ drv='''  - interval: 1s
     then:
       - lambda: |-
           static int prev = -1;
-          int now_ = id(RH).state | id(RC).state << 1 | id(fan_sw).state << 2 | id(changeover_w).state << 3 | id(changeover_g).state << 4 | id(bypass_sw).state << 5 | id(safety_fault) << 6 | id(heat_sw).state << 7 | id(cool_sw).state << 8;
-          if (now_ != prev) { prev = now_; printf("@%u = %s%s%s%s%s%s\\n", (unsigned) ((millis() - T0) / 1000), id(RH).state ? "HEAT " : "", id(RC).state ? "COOL " : "", id(fan_sw).state ? "fan " : "",
-              id(changeover_w).state ? "esp " : "pearl ", id(bypass_sw).state ? "bypass " : "", id(safety_fault) ? "FAULT" : ""); }
+          int now_ = id(RH).state | id(RC).state << 1 | id(fan_sw).state << 2 | id(changeover_w).state << 3 | id(changeover_g).state << 4 | id(bypass_sw).state << 5 | id(safety_fault) << 6 | id(heat_sw).state << 7 | id(cool_sw).state << 8 | id(changeover_y).state << 9;
+          if (now_ != prev) { prev = now_; printf("@%u = %s%s%s%s%s%s%s\\n", (unsigned) ((millis() - T0) / 1000), id(RH).state ? "HEAT " : "", id(RC).state ? "COOL " : "", id(fan_sw).state ? "fan " : "",
+              id(changeover_w).state ? "esp " : "pearl ", id(changeover_y).state ? "Y-esp " : "", id(bypass_sw).state ? "bypass " : "", id(safety_fault) ? "FAULT" : ""); }
 '''
 new="heat_relay" in s
 drv=drv.replace("RH","heat_relay" if new else "heat_sw").replace("RC","cool_relay" if new else "cool_sw")

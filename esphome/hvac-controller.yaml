@@ -83,12 +83,13 @@ esphome:
 #    ESP32 control relays 1,2,3 don't matter (disconnected)
 #    Triggered by: toggle, HA command, boot, 5 min without a keenect heartbeat,
 #    60 min without an API client, or 15 min after a safety fault
+#    If cooling stopped less than 5 min ago, Y reaches the Pearl only after that time.
 #    Ends by itself only on a live keenect heartbeat. After a safety fault or an
 #    HA command it stays until someone turns the Bypass switch off (or a reboot).
 #
 #  SAFETY PAUSE (overheat or overpressure, 15 min):
 #    Heat and cool off, changeover relays stay energized: the Pearl cannot restart a
-#    hot furnace. Then bypass. Turning Bypass on (switch or toggle) ends the pause.
+#    hot furnace. Then bypass. Only turning Bypass on (switch or toggle) ends it early.
 #    A reboot or power loss also ends it (fail-safe wins).
 #
 #  FAIL-SAFE (ESP32 dead / no power):
@@ -354,14 +355,14 @@ interval:
           // --- Coil-freeze cutout during cooling (supply_temp in °C, BME280 raw) ---
           // Thresholds: <3.3°C (~38°F) sustained 180s → shut off cool, keep fan+UV for thaw
           // Lockout clears when supply rises above 7.2°C (~45°F). No bypass.
-          // Only live readings count: a sensor that dies cold must not lock cooling out.
+          // Timed by the readings themselves: a sensor that dies cold must not lock cooling out.
           if (id(cool_on_since) > 0 && supply_age < 90000) {
             if (id(supply_temp).state < 3.3f) {
               if (id(cool_freeze_low_since) == 0) {
-                id(cool_freeze_low_since) = (now != 0) ? now : 1;
+                id(cool_freeze_low_since) = id(supply_last_read);
                 ESP_LOGW("safety", "Supply temp low (%.1fC/<38F) while cooling - monitoring for freeze",
                          id(supply_temp).state);
-              } else if (now - id(cool_freeze_low_since) > 180000) {
+              } else if (id(supply_last_read) - id(cool_freeze_low_since) > 170000) {
                 ESP_LOGE("safety", "Coil freeze: supply %.1fC/<38F for 180s - shutting off cool, keeping fan+UV for thaw",
                          id(supply_temp).state);
                 id(cool_sw).turn_off();
@@ -425,6 +426,11 @@ interval:
             }
           } else {
             overpressure_since = 0;
+          }
+
+          // --- Bypass began soon after cooling stopped: the Pearl gets Y once 5 min are over ---
+          if (id(bypass_sw).state && id(changeover_y).state && now - id(cool_last_off) >= 300000) {
+            id(changeover_y).turn_off();
           }
 
           // --- Keenect heartbeat watchdog (5 min) ---
@@ -692,7 +698,11 @@ switch:
       - switch.turn_off: fan_sw
       - switch.turn_off: uv_sw
       - switch.turn_off: changeover_w
-      - switch.turn_off: changeover_y
+      - if:
+          condition:  # compressor off for 5 min? Else the safety check releases Y later
+            lambda: "return id(cool_last_off) == 0 || millis() - id(cool_last_off) >= 300000;"
+          then:
+            - switch.turn_off: changeover_y
       - switch.turn_off: changeover_g
       - output.turn_on: warning_led
       - lambda: |-
@@ -701,9 +711,10 @@ switch:
     turn_off_action:
       - if:
           condition:
-            lambda: "return id(toggle_bypass);"
+            lambda: "return id(toggle_bypass) || !id(bypass_sw).state;"
           then:
-            - lambda: 'ESP_LOGW("bypass", "Cannot exit bypass - physical toggle overrides");'
+            # Not in bypass: nothing to end, above all not a safety pause.
+            - lambda: 'ESP_LOGW("bypass", "Cannot exit bypass - not in bypass, or the physical toggle overrides");'
           else:
             - switch.turn_on: changeover_w
             - delay: 200ms
@@ -712,16 +723,13 @@ switch:
             - switch.turn_on: changeover_g
             - output.turn_off: warning_led
             - lambda: |-
-                if (id(bypass_sw).state) {
-                  // The Pearl may have run until now, or this is a boot and nobody
-                  // knows: the short-cycle guards start here.
-                  uint32_t _t = millis(); if (_t == 0) _t = 1;
-                  id(heat_last_off) = _t;
-                  id(cool_last_off) = _t;
-                }
+                // The Pearl may have run until now, or this is a boot and nobody knows:
+                // the short-cycle guards start here.
+                uint32_t _t = millis(); if (_t == 0) _t = 1;
+                id(heat_last_off) = _t;
+                id(cool_last_off) = _t;
                 id(bypass_from_heartbeat) = false;
                 id(safety_fault) = false;
-                id(safety_pause_until) = 0;
                 id(bypass_sw).publish_state(false);
 
   - platform: restart

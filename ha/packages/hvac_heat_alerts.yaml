@@ -192,7 +192,10 @@ template:
       - name: "HVAC Safety Shutdown"
         unique_id: hvac_safety_shutdown
         device_class: problem
-        state: "{{ is_state('binary_sensor.hvac_controller_safety_fault', 'on') }}"
+        # No contact with the controller does not mean resolved: keep the last answer.
+        state: >
+          {% set s = states('binary_sensor.hvac_controller_safety_fault') %}
+          {{ s == 'on' or (s != 'off' and this.state == 'on') }}
         attributes:
           title: "FURNACE SHUT DOWN FOR SAFETY"
           message: >
@@ -207,7 +210,9 @@ template:
         unique_id: hvac_supply_sensor_dead
         device_class: problem
         delay_on: "00:05:00"
-        state: "{{ is_state('binary_sensor.hvac_controller_supply_sensor_fault', 'on') }}"
+        state: >
+          {% set s = states('binary_sensor.hvac_controller_supply_sensor_fault') %}
+          {{ s == 'on' or (s != 'off' and this.state == 'on') }}
         attributes:
           title: "Supply air sensor is dead"
           message: >

@@ -11,6 +11,10 @@ Version: 2.8.8 — the rest of that review, mostly AC (2026-12-30):
   the furnace or AC. Before, the heartbeat asked for it until the bypass.
 - The AC lockout also holds when the ESP32 ended a run by itself (coil freeze, 4 h)
   and would start it again: too cold by then counts as the end of the run.
+- The minimum run needs a relay that is on. A start the ESP32 refused (off time after a
+  boot or bypass) could otherwise begin after the room had stopped calling.
+- A safety shutdown (overheat, pressure) counts as bypass: all vents open at once, for
+  the hot furnace and for the backup thermostat 15 min later.
 - Vents stay as they are during the blower delay: a mode change no longer closes the
   room that just ran, and a silent room keeps its vent while it is the last one heated.
 
@@ -768,6 +772,7 @@ WEATHER_ENTITY = "weather.forecast_home"
 SUPPLY_TEMP_ENTITY = "sensor.hvac_controller_supply_temperature"
 RETURN_TEMP_ENTITY = "sensor.hvac_controller_return_temperature"
 PRESSURE_DELTA_ENTITY = "sensor.hvac_controller_pressure_delta"
+SAFETY_FAULT_ENTITY = "binary_sensor.hvac_controller_safety_fault"
 SUPPLY_FAULT_ENTITY = "binary_sensor.hvac_controller_supply_sensor_fault"
 HEAT_SWITCH_ENTITY = "switch.hvac_controller_heat"
 # Warmup: hold vents at minimum until supply air is conditioned (optional, heat only)
@@ -789,8 +794,8 @@ CRASH_RETRY_SECONDS = 900    # crashed evals led to bypass: first retry after th
 CRASH_RETRY_MAX = 14400      # the wait doubles after each retry, up to this
 RELAYS_LOST_SECONDS = 120    # HA cannot reach the furnace relays this long -> same
 # HA cannot see the ESP32 this long: act as if it is in bypass. It enters bypass 300 s
-# after the last heartbeat it got, so the vents open before that, whatever failed.
-BYPASS_ASSUMED_SECONDS = 240
+# after the last heartbeat it got, which can be 60 s old by now: the vents open before that.
+BYPASS_ASSUMED_SECONDS = 200
 TEMPS_LOST_SECONDS = 300     # every zone temp missing this long -> stop the heartbeat
 AIRFLOW_GRACE_SECONDS = 60   # calling zone without a confirmed-open vent -> guard acts
 # Heating: the guard acts only beyond these. The ESP32 cuts the heat at 160°F / 10 hPa.
@@ -1244,7 +1249,8 @@ def _bypass_active():
     s = _relay_state("bypass")
     if s in ("on", "off"):
         _st["bypass_unseen_since"] = None
-        return s == "on"
+        # After an overheat or overpressure the ESP32 keeps all off, then enters bypass.
+        return s == "on" or _is_on(SAFETY_FAULT_ENTITY)
     now = time_mod.time()
     if _st["bypass_unseen_since"] is None:
         _st["bypass_unseen_since"] = now
@@ -1647,7 +1653,8 @@ def _hvac_turn_off(emergency=False):
     """Shut down HVAC with proper sequence.
     emergency=True bypasses min-run check (keenect disabled, or mode changed)."""
     # Min-run protection: don't turn off too quickly after turning on
-    if not emergency and _st["last_hvac_on_time"] > 0:
+    relay = _relay_state({"HEATING": "heat", "COOLING": "cool"}.get(_st["main_state"], "heat"))
+    if not emergency and _st["last_hvac_on_time"] > 0 and relay != "off":  # "off": start refused by the ESP32
         run_elapsed = time_mod.time() - _st["last_hvac_on_time"]
         mode = _hvac_mode()
         if run_elapsed < MIN_RUN_TIME and mode != "OFF":
@@ -2520,7 +2527,7 @@ def _apply_zone_vents(results):
                 results[n]["op"] not in ("IDLE", "OFF", "")
                 for n in results if n != zone_name
             ])
-            if others_active and _st["vents_closed_after_off"]:  # else the blower still runs
+            if others_active and _st["vents_closed_after_off"] and not _st["stop_wanted"]:  # else it still blows
                 log.info(f"keenect: {zone_name} idle, others active -> close vents")
                 _close_zone(zone_name)
             else:
@@ -3113,7 +3120,7 @@ def _eval_master_pass():
     # path on transition (old != "IDLE"), so zones that were already IDLE when HVAC
     # activated are never closed there.  This sweep is idempotent — _close_zone is a
     # no-op when the vent is already 0.
-    if _st["hvac_on"] and demanding > 0 and not _st["airflow_relief"]:
+    if _st["hvac_on"] and demanding > 0 and not _st["airflow_relief"] and not _st["stop_wanted"]:
         # vent_levels keys are "zone:vent_id", so match by zone prefix (a bare
         # zone-name .get() always missed — the sweep was a silent no-op).
         stale = [z for z, zst in _st["zone_states"].items()
@@ -5105,11 +5112,13 @@ def keenect_heartbeat():
         except Exception:
             pass
     mode = _hvac_mode()
+    # The lockout may have come up since the last evaluation: no restart then either.
+    cool_ok = not _st["stop_wanted"] and not (_relay_state("cool") == "off" and _cool_locked_out())
     payload = json_mod.dumps({
         # Never ask for heat/cool while disabled or in another mode, whatever
         # main_state says: it stays HEATING when the shutoff could not be sent.
         "heat": enabled and _st.get("main_state") == "HEATING" and mode == "HEAT" and not _st["stop_wanted"],
-        "cool": enabled and _st.get("main_state") == "COOLING" and mode == "COOL" and not _st["stop_wanted"],
+        "cool": enabled and _st.get("main_state") == "COOLING" and mode == "COOL" and cool_ok,
         "fan": (enabled and _st.get("hvac_on", False)) or _st.get("recirc_active", False) or _circ_enabled(),
     }, separators=(',', ':'))
     # Not retained (2.6.23): the broker used to replay the last heartbeat to an

@@ -50,7 +50,10 @@ def build():
 def run(prog, script, start=0):
     """[(second, state words)] and [(second, pin)] for every relay pin that goes active."""
     env = dict(os.environ, T_SPEED=str(SPEED), T_SCRIPT=script, T_START=str(start))
-    out = subprocess.run([prog], env=env, capture_output=True, text=True, timeout=110, cwd=DIR / "tmp").stdout
+    r = subprocess.run([prog], env=env, capture_output=True, text=True, timeout=110, cwd=DIR / "tmp")
+    out = r.stdout
+    if r.returncode or "> end" not in out:
+        sys.exit(f"scenario did not finish (exit {r.returncode}): {script}\n{out[-800:]}")
     states, pins, now = [], [], 0
     for l in out.splitlines():
         m = re.match(r"@(\d+) ([=>]) (.*)", l)
@@ -87,6 +90,8 @@ RUNS = {
     "back": "1:wantcool;900:hb0;1500:hb1;2100:end", "restart": "1:wantcool;900:idle;960:cool;1000:cool;1500:end",
     "freeze": "1:wantcool;900:t2;1300:t12;1700:end", "dead": "1:wantcool;900:t2;935:sens0;2400:end",
     "deadfreeze": "1:wantcool;900:t2;1200:sens0;1500:t12;1600:sens1;2000:end",
+    "cancel": HOT + ";650:byp0;2000:end", "deadlate": "1:wantcool;900:t2;1065:sens0;2400:end",
+    "ylate": "1:wantcool;900:hb0;1100:idle;1700:end", "yrun": "1:wantcool;900:hb0;1700:end",
     "flip": "1:wantheat;400:cool;600:end", "inbypass": "400:byp1;420:heat;460:idle;500:byp0;900:end",
 }
 
@@ -123,7 +128,17 @@ def main():
     check("dead", "a sensor that dies cold does not stop the AC", "COOL" in at(R["dead"][0], 2390))
     st, _ = R["deadfreeze"]; c = first(st, "COOL", 1150)
     check("deadfreeze", "real freeze, then no readings: off until a warm reading", c and 1600 <= c <= 1730, c)
+    st, _ = R["cancel"]; p = first(st, "pearl", 500)
+    check("cancel", "Bypass off during the pause changes nothing", p and 1350 <= p <= 1430 and first(st, "HEAT", 500) is None, p)
+    check("deadlate", "sensor dies after 2.5 min of cold: no lockout", "COOL" in at(R["deadlate"][0], 2390))
+    for n in ("ylate", "yrun"):
+        st, _ = R[n]; off = next(x for x, s in st if x > 900 and "COOL" not in s)
+        b = first(st, "bypass", 1000); y = next((x for x, s in st if x >= b and "Y-esp" not in s), None)
+        check(n, "Pearl gets the compressor wire 5 min after cooling stopped", y and 295 <= y - off <= 340, (off, b, y))
+        check(n, "and heat and fan at once", "pearl" in at(st, b), at(st, b))
+    st, _ = R["bypass"]; b = first(st, "bypass", 700); check("bypass", "no cooling before: Y goes at once", "Y-esp" not in at(st, b + 3), at(st, b + 3))
     st, pins = R["flip"]; check("flip", "never heat and cool together", all(not ("HEAT" in s and "COOL" in s) for _, s in st))
+    check("flip", "both ran", first(st, "HEAT") and first(st, "COOL"))
     check("inbypass", "no relay moves while the Pearl has the furnace", not R["inbypass"][1], R["inbypass"][1])
     for n, (st, pins) in R.items():
         starts = len([1 for a, b in zip([(0, [])] + st, st) for w in ("HEAT", "COOL") if w in b[1] and w not in a[1]])
