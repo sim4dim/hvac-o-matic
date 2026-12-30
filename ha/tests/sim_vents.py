@@ -162,7 +162,7 @@ class Sim:
                          "health_sensors": [], "health_sensors_temp": []}
             self.temps[zn] = "IDLE"
         self.reports_alive = True
-        self.states["switch.hvac_controller_bypass"] = "off"
+        self.states["switch.hvac_controller_bypass"] = self.states["switch.hvac_controller_cool"] = "off"
         self.room = {zn: 64.0 for zn in zones}
         self.furnace = [130, 0.7]         # supply °F, pressure hPa; None = not reporting
 
@@ -735,6 +735,7 @@ def esp32(s, out):
     """The ESP32's side: bypass after 5 min without a heartbeat, else it obeys.
     s.relay = [heat, cool]; HA sees it only while s.api is True."""
     s.relay, s.api, s.esp_bypass, seen, start = [False, False], True, False, [0], s.c.now
+    s.mqtt, last = True, [start]
     get = s.g["state"].get
 
     def see(e):
@@ -764,14 +765,16 @@ def esp32(s, out):
 
     def tick():
         s.c.at(s.c.now + 5, tick)
-        if len(out) > seen[0]:
-            seen[0] = len(out)
+        new = len(out) > seen[0]
+        seen[0] = len(out)
+        if new and s.mqtt:
+            last[0] = out[-1][0]
             if s.esp_bypass:
                 s.esp_bypass = False
             else:
                 relay(0, out[-1][1]["heat"]); relay(1, out[-1][1]["cool"])
-        if not s.esp_bypass and s.c.now - (out[-1][0] if out else start) > 300:
-            s.esp_bypass, s.relay = True, [False, False]
+        if not s.esp_bypass and s.c.now - last[0] > 300:
+            s.esp_bypass = True; relay(0, False); relay(1, False)
     s.c.at(s.c.now + 1, tick)
 
 
@@ -1005,12 +1008,17 @@ def control_lost(s):
 
 def handover_vents(s):
     """42. Link lost while idle: vents are open before the backup thermostat gets the furnace"""
-    for phase in (0, 13, 31, 47):
-        s = linked(); s.c.run(phase); s.api = False
-        while not s.esp_bypass and s.c.now < 1e12:
-            s.c.run(1)
-        check(f"phase {phase}: all open at the handover", all(v.level == 100 for v in s.vents.values()),
-              [v.level for v in s.vents.values()])
+    for mqtt in (True, False):
+        for phase in (0, 13, 31, 47):
+            s = linked(); s.c.run(phase); s.api, s.mqtt = False, mqtt
+            while not s.esp_bypass and s.c.now < 1e12:
+                s.c.run(1)
+            check(f"MQTT {'works' if mqtt else 'lost too'}, phase {phase}: all open at the handover",
+                  all(v.level == 100 for v in s.vents.values()), [v.level for v in s.vents.values()])
+    s = linked(); real(s, "_hvac_mode"); del s.states["input_select.hvac_mode"]
+    while not s.esp_bypass and s.c.now < 1e12:
+        s.c.run(1)
+    s.c.run(30); check("no mode entity at all: open too", all(v.level == 100 for v in s.vents.values()), [v.level for v in s.vents.values()])
 
 
 def after_bypass(s):
@@ -1034,8 +1042,15 @@ def reload_link_down(s):
     s.g["state"].get = lambda e: "unavailable" if str(e).startswith("switch.hvac_controller_") and "bypass" not in e else get(e)
     s.c.spawn(s.g["on_startup"]); s.c.run(230)
     check("vent open until the next heartbeat plus the blower delay", s.v("gene").level == 100, s.v("gene").level)
-    s.c.run(60); check("then closed", s.v("gene").level == 0, s.v("gene").level)
+    s.g["state"].get = get; s.c.run(60); check("then closed", s.v("gene").level == 0, s.v("gene").level)
     check("no crashes", not s.crashes, s.crashes[:2])
+    s = linked(); s.temps["gene"] = "HEATING"; s.c.run(600); s.temps["gene"] = "IDLE"; s.api = s.mqtt = False
+    bare_startup(s)
+    s.g["_load_state"] = lambda: s.st.update(main_state="HEATING", hvac_on=True, hvac_off_time=None, vents_closed_after_off=True)
+    s.c.spawn(s.g["on_startup"]); shut = []
+    for _ in range(900):
+        s.c.run(1); shut.append(s.relay[0] and not any(v.level for v in s.vents.values()))
+    check("ESP32 off the network: never heat with all vents closed", not any(shut), sum(shut))
 
 
 def lost_off_command(s):
@@ -1053,6 +1068,15 @@ def lost_off_command(s):
             while s.v("gene").level and s.c.now < t + 900:
                 s.c.run(1)
             check(f"{off}, phase {phase}: vents close 175-200 s after the real stop", 175 <= s.c.now - t <= 200, s.c.now - t)
+    s = linked(); s.temps["gene"] = "HEATING"; s.c.run(600); s.g["switch"].turn_off = lambda entity_id: None
+    set_mode(s, "OFF"); s.temps["gene"] = "IDLE"; s.c.run(3); s.api = False
+    while s.relay[0]:
+        s.c.run(1)
+    t = s.c.now; s.c.run(20); s.api = True
+    s.c.spawn(lambda: s.g["on_relay_change"](var_name="switch.hvac_controller_heat", value="off", old_value="unavailable"))
+    while s.v("gene").level and s.c.now < t + 900:
+        s.c.run(1)
+    check("link gone meanwhile: vents close 175-220 s after the real stop", 175 <= s.c.now - t <= 220, s.c.now - t)
 
 
 def failed_start_delay(s):
@@ -1060,10 +1084,13 @@ def failed_start_delay(s):
     s = linked(); s.temps["gene"] = "HEATING"; s.c.run(600); s.temps["gene"] = "IDLE"
     while s.relay[0]:
         s.c.run(1)
+    on = s.g["switch"].turn_on; s.sent = []
+    s.g["switch"].turn_on = lambda entity_id: (s.sent.append(relay_name(entity_id)), on(entity_id))
     t = s.c.now; s.c.run(121); s.missing = ("heat",); s.temps["gene"] = "HEATING"; s.c.run(20)
+    check("no fan either", "fan" not in s.sent, s.sent)
     s.temps["gene"] = "IDLE"; set_mode(s, "OFF"); s.c.run(t + 170 - s.c.now)
     check("vent open at 170 s", s.v("gene").level == 100, s.v("gene").level)
-    s.c.run(60); check("closed after the delay", s.v("gene").level == 0, s.v("gene").level)
+    s.missing = (); s.c.run(60); check("closed after the delay", s.v("gene").level == 0, s.v("gene").level)
 
 
 def mode_change_now(s):
