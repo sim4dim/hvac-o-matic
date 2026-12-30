@@ -82,9 +82,14 @@ esphome:
 #    Pearl thermostat controls furnace directly via changeover NC
 #    ESP32 control relays 1,2,3 don't matter (disconnected)
 #    Triggered by: toggle, HA command, boot, 5 min without a keenect heartbeat,
-#    60 min without an API client, or a safety fault
+#    60 min without an API client, or 15 min after a safety fault
 #    Ends by itself only on a live keenect heartbeat. After a safety fault or an
 #    HA command it stays until someone turns the Bypass switch off (or a reboot).
+#
+#  SAFETY PAUSE (overheat or overpressure, 15 min):
+#    Heat and cool off, changeover relays stay energized: the Pearl cannot restart a
+#    hot furnace. Then bypass. Turning Bypass on (switch or toggle) ends the pause.
+#    A reboot or power loss also ends it (fail-safe wins).
 #
 #  FAIL-SAFE (ESP32 dead / no power):
 #    All relays de-energize -> NC -> Pearl controls furnace
@@ -213,6 +218,11 @@ globals:
     type: bool
     restore_value: false
     initial_value: "false"
+  # millis() when the pause after a safety fault ends and the Pearl takes over, 0 = no pause
+  - id: safety_pause_until
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
   # millis() of the last supply temperature reading, 0 = none yet
   - id: supply_last_read
     type: uint32_t
@@ -243,6 +253,7 @@ mqtt:
             bool want_fan  = x["fan"]  | false;
             // Only apply if in ESP32 control mode (not bypass/watchdog)
             if (id(watchdog_tripped)) return;
+            if (id(safety_pause_until) != 0) return;  // everything stays off
             // B2.4: Auto-exit bypass when keenect returns, but ONLY if bypass was triggered by
             // heartbeat loss (not hardware fault or physical toggle). bypass_sw.turn_off() has
             // 200ms delays for changeover relay sequencing (async), so bypass_sw.state remains
@@ -272,6 +283,7 @@ interval:
           // Skip watchdog until first API connection
           if (id(last_api_time) == 0) return;
           if (id(watchdog_tripped)) return;
+          if (id(safety_pause_until) != 0) return;
           if (id(ha_api).is_connected()) {
             id(last_api_time) = millis();
             return;
@@ -302,6 +314,23 @@ interval:
     then:
       - lambda: |-
           uint32_t now = millis();
+          uint32_t supply_age = id(supply_last_read) != 0 ? now - id(supply_last_read) : UINT32_MAX;  // read every 30 s
+
+          // Overheat or overpressure: all off for 15 min, then the Pearl takes over.
+          // A heartbeat must not end that bypass.
+          auto safety_trip = [&](const std::string &why) {
+            id(heat_sw).turn_off();
+            id(cool_sw).turn_off();
+            id(safety_fault_reason).publish_state(why);  // before the fault: HA's alert reads it
+            id(safety_fault) = true;
+            uint32_t until = now + 900000;
+            id(safety_pause_until) = (until != 0) ? until : 1;
+          };
+          if (id(safety_pause_until) != 0 && (int32_t)(now - id(safety_pause_until)) >= 0) {
+            ESP_LOGW("safety", "Safety pause over - Pearl takes over");
+            id(bypass_from_heartbeat) = false;
+            id(bypass_sw).turn_on();  // also clears the pause
+          }
 
           // --- Forget expired cooldowns. Left set, they block heat/cool again for up to
           // 49.7 days once millis() wraps to 0. ---
@@ -325,7 +354,8 @@ interval:
           // --- Coil-freeze cutout during cooling (supply_temp in °C, BME280 raw) ---
           // Thresholds: <3.3°C (~38°F) sustained 180s → shut off cool, keep fan+UV for thaw
           // Lockout clears when supply rises above 7.2°C (~45°F). No bypass.
-          if (id(cool_on_since) > 0 && id(supply_temp).has_state()) {
+          // Only live readings count: a sensor that dies cold must not lock cooling out.
+          if (id(cool_on_since) > 0 && supply_age < 90000) {
             if (id(supply_temp).state < 3.3f) {
               if (id(cool_freeze_low_since) == 0) {
                 id(cool_freeze_low_since) = (now != 0) ? now : 1;
@@ -349,28 +379,25 @@ interval:
             id(cool_freeze_low_since) = 0;
           }
           // Clear freeze lockout when supply warms above 7.2°C (~45°F)
-          if (id(cool_freeze_lockout) && id(supply_temp).has_state() && id(supply_temp).state > 7.2f) {
+          if (id(cool_freeze_lockout) && supply_age < 90000 && id(supply_temp).state > 7.2f) {
             ESP_LOGI("safety", "Coil thaw complete (supply %.1fC/>45F) - clearing freeze lockout",
                      id(supply_temp).state);
             id(cool_freeze_lockout) = false;
           }
 
           // --- Supply temp high limit: 71.1°C (160°F) on 3 checks in a row (60 s) ---
-          // Sustained, because this bypass stays until someone clears it. The highest
+          // Sustained, because the bypass after it stays until someone clears it. The highest
           // supply seen 2026-12-01..21 was 138°F. A stale reading does not count.
           static uint32_t supply_hot_since = 0;
-          bool supply_fresh = id(supply_last_read) != 0 && now - id(supply_last_read) < 45000;  // read every 30 s
+          bool supply_fresh = supply_age < 45000;
           if (id(heat_on_since) > 0 && supply_fresh && id(supply_temp).state > 71.1f) {
             if (supply_hot_since == 0) {
               supply_hot_since = (now != 0) ? now : 1;
               ESP_LOGW("safety", "Supply %.1fC (>160F) while heating - monitoring", id(supply_temp).state);
             } else if (now - supply_hot_since > 45000) {
-              ESP_LOGE("safety", "Supply %.1fC (>160F) for 60s - heat off + bypass", id(supply_temp).state);
+              ESP_LOGE("safety", "Supply %.1fC (>160F) for 60s - heat off, 15 min pause", id(supply_temp).state);
               supply_hot_since = 0;
-              id(heat_sw).turn_off();
-              id(bypass_from_heartbeat) = false;  // safety fault - a heartbeat must not end this bypass
-              id(safety_fault) = true;
-              id(bypass_sw).turn_on();
+              safety_trip(str_sprintf("supply air %.0f°F", id(supply_temp).state * 1.8f + 32.0f));
             }
           } else {
             supply_hot_since = 0;
@@ -385,20 +412,16 @@ interval:
           // --- Overpressure check (delta > 10 hPa on 3 checks in a row, 60 s) ---
           static uint32_t overpressure_since = 0;
           if ((id(heat_on_since) > 0 || id(cool_on_since) > 0)
-              && id(pressure_delta).has_state()
+              && supply_fresh && id(pressure_delta).has_state()
               && fabs(id(pressure_delta).state) > 10.0) {
             if (overpressure_since == 0) {
               overpressure_since = (now != 0) ? now : 1;
               ESP_LOGW("safety", "Overpressure (dP=%.1f hPa) - monitoring", id(pressure_delta).state);
             } else if (now - overpressure_since > 45000) {
-              ESP_LOGE("safety", "Overpressure for 60s (dP=%.1f hPa) - forcing off + bypass",
+              ESP_LOGE("safety", "Overpressure for 60s (dP=%.1f hPa) - all off, 15 min pause",
                        id(pressure_delta).state);
               overpressure_since = 0;
-              id(heat_sw).turn_off();
-              id(cool_sw).turn_off();
-              id(bypass_from_heartbeat) = false;  // safety fault - a heartbeat must not end this bypass
-              id(safety_fault) = true;
-              id(bypass_sw).turn_on();
+              safety_trip(str_sprintf("duct pressure %.1f hPa", id(pressure_delta).state));
             }
           } else {
             overpressure_since = 0;
@@ -407,7 +430,7 @@ interval:
           // --- Keenect heartbeat watchdog (5 min) ---
           // Only trip once per outage (guard !bypass_sw.state prevents re-setting bypass_from_heartbeat
           // if another fault already took bypass for a hardware reason)
-          if (!id(bypass_sw).state
+          if (!id(bypass_sw).state && id(safety_pause_until) == 0
               && (id(last_heartbeat) == 0 || now - id(last_heartbeat) > 300000)) {
             ESP_LOGW("safety", "No keenect heartbeat for 5min - activating bypass");
             id(bypass_from_heartbeat) = true;
@@ -428,6 +451,8 @@ interval:
           uint8_t r = 0, g = 0, b = 0;
           if (id(watchdog_tripped)) {
             if (flash) { r = 255; g = 77; b = 0; }
+          } else if (id(safety_pause_until) != 0) {
+            if (flash) { r = 255; g = 0; b = 0; }
           } else if (id(bypass_sw).state) {
             r = 128; g = 0; b = 255;
           } else if (id(heat_sw).state) {
@@ -459,93 +484,124 @@ i2c:
 switch:
   # --- Control relays (1-4) - only active in ESP32 mode ---
 
-  # HEAT and COOL are interlocked - cannot be on simultaneously
-  - platform: gpio
-    pin:
-      number: GPIO4     # Relay 1
-      inverted: true
+  # HEAT and COOL are interlocked - cannot be on simultaneously. Each is a template
+  # switch that Home Assistant and the heartbeat use, with the start guards, in front of
+  # an internal relay: a blocked start never reaches the relay pin.
+  - platform: template
     name: "Heat"
     id: heat_sw
     icon: "mdi:fire"
     restore_mode: ALWAYS_OFF
-    interlock: [heat_sw, cool_sw]
+    optimistic: false
+    turn_on_action:
+      - lambda: |-
+          if (id(heat_relay).state) return;
+          const char *why = nullptr;
+          if (id(bypass_sw).state) {
+            why = "bypass, the Pearl has the furnace";
+          } else if (id(safety_pause_until) != 0) {
+            why = "pause after a safety fault";
+          } else if (id(heat_cooldown_until) != 0 && (int32_t)(id(heat_cooldown_until) - millis()) > 0) {
+            why = "max-run cooldown active";
+          } else if (id(heat_last_off) > 0 && millis() - id(heat_last_off) < 120000) {
+            why = "< 120s since last off";
+          }
+          if (why != nullptr) {
+            ESP_LOGW("safety", "Heat blocked: %s", why);
+            id(heat_sw).publish_state(false);
+            return;
+          }
+          id(heat_relay).turn_on();
+    turn_off_action:
+      - switch.turn_off: heat_relay
+
+  - platform: gpio
+    pin:
+      number: GPIO4     # Relay 1
+      inverted: true
+    id: heat_relay
+    internal: true
+    restore_mode: ALWAYS_OFF
+    interlock: [heat_relay, cool_relay]
     interlock_wait_time: 500ms
     on_turn_on:
       - lambda: |-
-          if (id(heat_cooldown_until) != 0 && (int32_t)(id(heat_cooldown_until) - millis()) > 0) {
-            ESP_LOGW("safety", "Heat blocked: max-run cooldown active");
-            id(heat_sw).turn_off();
-            return;
-          }
-          if (id(heat_last_off) > 0 && millis() - id(heat_last_off) < 120000) {
-            ESP_LOGW("safety", "Short-cycle protection: heat blocked (< 120s since last off)");
-            id(heat_sw).turn_off();
-            return;
-          }
           uint32_t _t = millis(); if (_t == 0) _t = 1;
           id(heat_on_since) = _t;
+          id(heat_sw).publish_state(true);
           id(fan_sw).turn_on();
           id(uv_sw).turn_on();
     on_turn_off:
       - lambda: |-
-          // Only stamp last_off on a genuine run→off transition.
-          // If heat_on_since is 0 the relay was never actually running this
-          // cycle (boot ALWAYS_OFF or a short-cycle-blocked attempt called
-          // turn_off) — stamping in those cases re-arms the guard window
-          // against a run that never happened, causing livelock.
+          // Only stamp last_off after a real run, not at boot: that would re-arm the
+          // guard against a run that never happened.
           if (id(heat_on_since) != 0) {
             uint32_t _t = millis(); if (_t == 0) _t = 1;
             id(heat_last_off) = _t;
           }
           id(heat_on_since) = 0;
+          id(heat_sw).publish_state(false);
           if (!id(cool_sw).state) {
             id(fan_sw).turn_off();
             id(uv_sw).turn_off();
           }
 
-  - platform: gpio
-    pin:
-      number: GPIO5     # Relay 2
-      inverted: true
+  - platform: template
     name: "Cool"
     id: cool_sw
     icon: "mdi:snowflake"
     restore_mode: ALWAYS_OFF
-    interlock: [heat_sw, cool_sw]
+    optimistic: false
+    turn_on_action:
+      - lambda: |-
+          if (id(cool_relay).state) return;
+          const char *why = nullptr;
+          if (id(bypass_sw).state) {
+            why = "bypass, the Pearl has the furnace";
+          } else if (id(safety_pause_until) != 0) {
+            why = "pause after a safety fault";
+          } else if (id(cool_cooldown_until) != 0 && (int32_t)(id(cool_cooldown_until) - millis()) > 0) {
+            why = "max-run cooldown active";
+          } else if (id(cool_freeze_lockout)) {
+            why = "coil freeze lockout (supply must warm above 45F/7.2C)";
+          } else if (id(cool_last_off) > 0 && millis() - id(cool_last_off) < 300000) {
+            why = "< 300s since last off";
+          }
+          if (why != nullptr) {
+            ESP_LOGW("safety", "Cool blocked: %s", why);
+            id(cool_sw).publish_state(false);
+            return;
+          }
+          id(cool_relay).turn_on();
+    turn_off_action:
+      - switch.turn_off: cool_relay
+
+  - platform: gpio
+    pin:
+      number: GPIO5     # Relay 2
+      inverted: true
+    id: cool_relay
+    internal: true
+    restore_mode: ALWAYS_OFF
+    interlock: [heat_relay, cool_relay]
     interlock_wait_time: 500ms
     on_turn_on:
       - lambda: |-
-          if (id(cool_cooldown_until) != 0 && (int32_t)(id(cool_cooldown_until) - millis()) > 0) {
-            ESP_LOGW("safety", "Cool blocked: max-run cooldown active");
-            id(cool_sw).turn_off();
-            return;
-          }
-          if (id(cool_freeze_lockout)) {
-            ESP_LOGW("safety", "Cool blocked: coil freeze lockout active (supply must warm above 45F/7.2C)");
-            id(cool_sw).turn_off();
-            return;
-          }
-          if (id(cool_last_off) > 0 && millis() - id(cool_last_off) < 300000) {
-            ESP_LOGW("safety", "Short-cycle protection: cool blocked (< 300s since last off)");
-            id(cool_sw).turn_off();
-            return;
-          }
           uint32_t _t = millis(); if (_t == 0) _t = 1;
           id(cool_on_since) = _t;
+          id(cool_sw).publish_state(true);
           id(fan_sw).turn_on();
           id(uv_sw).turn_on();
     on_turn_off:
       - lambda: |-
-          // Only stamp last_off on a genuine run→off transition.
-          // If cool_on_since is 0 the relay was never actually running this
-          // cycle (boot ALWAYS_OFF or a short-cycle-blocked attempt called
-          // turn_off) — stamping in those cases re-arms the guard window
-          // against a run that never happened, causing livelock.
+          // Only stamp last_off after a real run, not at boot: that would re-arm the
+          // guard against a run that never happened.
           if (id(cool_on_since) != 0) {
             uint32_t _t = millis(); if (_t == 0) _t = 1;
             id(cool_last_off) = _t;
           }
           id(cool_on_since) = 0;
+          id(cool_sw).publish_state(false);
           if (!id(heat_sw).state) {
             id(fan_sw).turn_off();
             id(uv_sw).turn_off();
@@ -639,7 +695,9 @@ switch:
       - switch.turn_off: changeover_y
       - switch.turn_off: changeover_g
       - output.turn_on: warning_led
-      - lambda: "id(bypass_sw).publish_state(true);"
+      - lambda: |-
+          id(safety_pause_until) = 0;
+          id(bypass_sw).publish_state(true);
     turn_off_action:
       - if:
           condition:
@@ -654,8 +712,16 @@ switch:
             - switch.turn_on: changeover_g
             - output.turn_off: warning_led
             - lambda: |-
+                if (id(bypass_sw).state) {
+                  // The Pearl may have run until now, or this is a boot and nobody
+                  // knows: the short-cycle guards start here.
+                  uint32_t _t = millis(); if (_t == 0) _t = 1;
+                  id(heat_last_off) = _t;
+                  id(cool_last_off) = _t;
+                }
                 id(bypass_from_heartbeat) = false;
                 id(safety_fault) = false;
+                id(safety_pause_until) = 0;
                 id(bypass_sw).publish_state(false);
 
   - platform: restart
@@ -737,6 +803,11 @@ binary_sensor:
     id: safety_fault_active
     device_class: problem
     lambda: "return id(safety_fault);"
+
+  - platform: template
+    name: "Safety Pause Active"
+    id: safety_pause_active
+    lambda: "return id(safety_pause_until) != 0;"
 
   # Safety-state visibility: expose internal cooldown/lockout/watchdog globals to HA
   - platform: template
@@ -938,6 +1009,8 @@ display:
           } else {
             it.printf(0, 39, id(font1), "** BYPASS **");
           }
+        } else if (id(safety_pause_until) != 0) {
+          it.printf(0, 39, id(font1), "SAFETY PAUSE %dm", (int) ((id(safety_pause_until) - millis()) / 60000) + 1);
         } else {
           it.printf(0, 39, id(font1), "Bypass: OFF");
         }
@@ -977,6 +1050,12 @@ display:
       }
 
 text_sensor:
+  # Why the last safety fault tripped. Stays after the fault is cleared.
+  - platform: template
+    name: "Safety Fault Reason"
+    id: safety_fault_reason
+    icon: "mdi:alert-octagon"
+    update_interval: never
   - platform: wifi_info
     ip_address:
       id: ip_addr

@@ -6,6 +6,14 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.8.8 — the rest of that review, mostly AC (2026-12-30):
+- A shutoff that HA could not send is also taken out of the heartbeat, so MQTT stops
+  the furnace or AC. Before, the heartbeat asked for it until the bypass.
+- The AC lockout also holds when the ESP32 ended a run by itself (coil freeze, 4 h)
+  and would start it again: too cold by then counts as the end of the run.
+- Vents stay as they are during the blower delay: a mode change no longer closes the
+  room that just ran, and a silent room keeps its vent while it is the last one heated.
+
 Version: 2.8.7 — fixes from a review of 2.8.4 to 2.8.6 (2026-12-30):
 - The heartbeat is also held when HA has no bypass switch, no relay switch for the
   current mode, or no valid mode. Each of these could leave the house without heat
@@ -984,6 +992,7 @@ _st = {
     "crash_retry_wait": CRASH_RETRY_SECONDS,
     "gw_lost_since": None,      # GW1000_ALIVE_ENTITY unavailable since
     "temps_lost_since": None,   # every zone temperature missing since
+    "stop_wanted": False,       # a shutoff failed: do not ask for heat or cool meanwhile
     "relays_lost_since": None,  # furnace relays unavailable in HA since
     "heartbeat_held": False,
     "bypass_unseen_since": None,  # no state of the bypass switch in HA since
@@ -1554,6 +1563,12 @@ def _lockout_temp():
         return None
 
 
+def _cool_locked_out():
+    """True while it is too cold outside to start the AC."""
+    ot = _lockout_temp()
+    return ot is not None and ot < _cool_lockout_temp()
+
+
 def _hvac_turn_on():
     """Activate HVAC in current mode."""
     mode = _hvac_mode()
@@ -1571,12 +1586,9 @@ def _hvac_turn_on():
         )
         return
 
-    if mode == "COOL":
-        ot = _lockout_temp()
-        lockout = _cool_lockout_temp()
-        if ot is not None and ot < lockout:
-            log.warning(f"keenect: COOL blocked - outdoor temp {ot}°F < {lockout}°F")
-            return
+    if mode == "COOL" and _cool_locked_out():
+        log.warning(f"keenect: COOL blocked - outdoor temp {_lockout_temp()}°F < {_cool_lockout_temp()}°F")
+        return
     # If already on in a different mode, turn off first
     if _st["hvac_on"] and (
         (mode == "HEAT" and _st["main_state"] == "COOLING") or
@@ -1655,7 +1667,9 @@ def _hvac_turn_off(emergency=False):
 
     if not ok:
         log.error("keenect: HVAC mode-off push failed, not changing state")
+        _st["stop_wanted"] = True  # the heartbeat tells the ESP32
         return
+    _st["stop_wanted"] = False
 
     if _st["recirc_active"] or _circ_enabled():
         if not _hvac_push(6):   # keep fan
@@ -2506,7 +2520,7 @@ def _apply_zone_vents(results):
                 results[n]["op"] not in ("IDLE", "OFF", "")
                 for n in results if n != zone_name
             ])
-            if others_active:
+            if others_active and _st["vents_closed_after_off"]:  # else the blower still runs
                 log.info(f"keenect: {zone_name} idle, others active -> close vents")
                 _close_zone(zone_name)
             else:
@@ -3021,7 +3035,9 @@ def _eval_master_pass():
                     pass
             if fc >= SENSOR_FAIL_NEUTRAL:
                 _st["zone_states"][zn] = "IDLE"  # else it shows, and counts as, heating
-            if fc >= SENSOR_FAIL_NEUTRAL and _st["vents_closed_after_off"]:  # not during the blower delay
+            others = [z for z, st in _st["zone_states"].items() if z != zn and st in ("HEATING", "COOLING")]
+            # Not during the blower delay, and not while the furnace runs only for this room.
+            if fc >= SENSOR_FAIL_NEUTRAL and _st["vents_closed_after_off"] and (others or not _st["hvac_on"]):
                 zone = ZONES[zn]
                 fan_vo = zone.get("fan_vo", 30)
                 log.warning(f"keenect: sensor dead - {zn} None {fc}x, moving vent to neutral ({fan_vo})")
@@ -3115,8 +3131,13 @@ def _eval_master_pass():
             return True
         if _st["recirc_active"]:
             _stop_recirc("Zone demand")
+        _st["stop_wanted"] = False
         if _st["hvac_on"] and _st["main_state"] == {"HEAT": "COOLING", "COOL": "HEATING"}.get(mode):
             # The shutoff on the mode change did not work: again.
+            _hvac_turn_off(emergency=True)
+        if (_st["hvac_on"] and _st["main_state"] == "COOLING"
+                and _relay_state("cool") == "off" and _cool_locked_out()):
+            log.warning("keenect: the ESP32 stopped the AC and it is too cold outside now - ending the run")
             _hvac_turn_off(emergency=True)
         if _st["hvac_on"] and _st["main_state"] == "IDLE":
             log.warning("keenect: unfinished HVAC start found, starting again")
@@ -3212,7 +3233,9 @@ def _check_vent_closure_timer(now):
             return  # it may still run; _check_consistency closes them after 10 min
         log.info(f"keenect: closing all vents ({elapsed:.0f}s since HVAC off)")
         for zn in ZONES:
-            if _st["sensor_fail_count"].get(zn, 0) < SENSOR_FAIL_NEUTRAL:  # else the next eval parks it
+            # Not a room that calls (its start waits for the off time) or that the next eval parks.
+            if (_st["zone_states"].get(zn) not in ("HEATING", "COOLING")
+                    and _st["sensor_fail_count"].get(zn, 0) < SENSOR_FAIL_NEUTRAL):
                 _close_zone(zn)
         _st["vents_closed_after_off"] = True
         _st["hvac_off_time"] = None
@@ -3312,7 +3335,7 @@ def _update_status():
             "recirc_active": _st["recirc_active"],
             "circulating": _circ_enabled(),
             "outdoor_temp": ot,
-            "cool_lockout": lockout_temp is not None and lockout_temp < _cool_lockout_temp(),
+            "cool_lockout": _cool_locked_out(),
             "warmup_sensor_available": _st.get("_warmup_sensors_ok", True),
             "airflow_relief": _st["airflow_relief"],
             # zone -> end time (epoch); read by hvac_heat_alerts.yaml
@@ -5085,8 +5108,8 @@ def keenect_heartbeat():
     payload = json_mod.dumps({
         # Never ask for heat/cool while disabled or in another mode, whatever
         # main_state says: it stays HEATING when the shutoff could not be sent.
-        "heat": enabled and _st.get("main_state") == "HEATING" and mode == "HEAT",
-        "cool": enabled and _st.get("main_state") == "COOLING" and mode == "COOL",
+        "heat": enabled and _st.get("main_state") == "HEATING" and mode == "HEAT" and not _st["stop_wanted"],
+        "cool": enabled and _st.get("main_state") == "COOLING" and mode == "COOL" and not _st["stop_wanted"],
         "fan": (enabled and _st.get("hvac_on", False)) or _st.get("recirc_active", False) or _circ_enabled(),
     }, separators=(',', ':'))
     # Not retained (2.6.23): the broker used to replay the last heartbeat to an

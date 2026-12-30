@@ -1115,6 +1115,59 @@ def stuck_station_reload(s):
     s.states["sensor.weewx_outdoor_temperature"] = "71.0"; s.c.run(600); check("station moves again: AC runs", s.relay[1])
 
 
+def failed_stop(s):
+    """49. A shutoff HA cannot send: the next heartbeat stops the furnace"""
+    s = linked(); s.temps["gene"] = "HEATING"; s.c.run(600); s.api = False; s.temps["gene"] = "IDLE"; t = s.c.now
+    while s.relay[0]:
+        s.c.run(1)
+    check("room satisfied, link just lost: off within 80 s", s.c.now - t <= 80, s.c.now - t)
+    s.api = True; s.c.run(30); s.temps["gene"] = "HEATING"; s.c.run(300); check("link back: heats again", s.relay[0])
+    s = linked("COOL"); s.temps["gene"] = "COOLING"; s.c.run(700); s.cooldown_until = s.c.now + 300; s.set_relay(1, False)
+    s.c.run(280); s.missing = ("cool",); s.temps["gene"] = "IDLE"; ran = []
+    for _ in range(900):
+        s.c.run(1); ran.append(s.relay[1])
+    check("cool entity lost and room satisfied during the ESP32's pause: AC does not start", not any(ran), sum(ran))
+
+
+def lockout_in_pause(s):
+    """50. It gets too cold while the ESP32 pauses the AC (coil freeze, 4 h limit)"""
+    s = linked("COOL"); cold = [55.0]; s.g["_lockout_temp"] = lambda: cold[0]
+    s.temps["gene"] = "COOLING"; s.c.run(700); check("AC runs at 55°F", s.relay[1])
+    cold[0] = 49.0; s.c.run(300); check("a run in progress goes on at 49°F", s.relay[1])
+    s.cooldown_until = s.c.now + 600; s.set_relay(1, False); s.c.run(1800)
+    check("after the pause it stays off", not s.relay[1] and s.st["main_state"] == "IDLE", (s.relay, s.st["main_state"]))
+    cold[0] = 55.0; s.c.run(60); check("55°F again: runs", s.relay[1])
+
+
+def vents_in_delay(s):
+    """51. Real vent logic: vents wait for the blower after a mode change and with a silent room"""
+    def start(mode):
+        s = linked(mode); real(s, "_apply_zone_vents"); s.g["_calc_opening"] = lambda *a: 100
+        s.g["_is_warming_up"] = lambda: False
+        s.g["_eval_zone"] = lambda zn: None if zn in s.dead else {
+            "op": s.temps[zn], "old": s.st["zone_states"].get(zn, "IDLE"), "temp": 64.0, "hyst": 1, "heat_sp": 64, "cool_sp": 76}
+        s.temps["gene"] = mode + "ING"; s.c.run(400)
+        return s
+    for a, b, i in (("HEAT", "COOL", 0), ("COOL", "HEAT", 1)):
+        for lost in (False, True):
+            s = start(a); check(f"{a} runs", s.relay[i]); s.v("ben").reach = False
+            if lost:
+                s.g["switch"].turn_off = lambda entity_id: None
+            s.temps["gene"], s.temps["ben"] = "IDLE", b + "ING"; set_mode(s, b); shut = off = 0
+            for k in range(175):
+                s.c.run(1); off = 0 if s.relay[i] else off + 1
+                shut += not any(v.level for v in s.vents.values()) and not s.relay[1 - i]  # then _airflow_guard decides
+            check(f"{a}->{b}, new vent unreachable{', off command lost' if lost else ''}: old vent open for the blower", not shut, shut)
+            s.v("ben").reach = True; s.c.run(400)
+            check(f"then {b} runs with the right vents", s.relay[1 - i] and s.v("ben").level == 100 and s.v("gene").level == 0,
+                  (s.relay, s.v("ben").level, s.v("gene").level))
+    s = linked(); s.temps["gene"] = "HEATING"; s.c.run(100)
+    s.dead.add("gene"); s.g["_hvac_turn_off"], off = (lambda **k: None), s.g["_hvac_turn_off"]; s.c.run(200)
+    check("only this room, furnace still on: its vent stays", s.v("gene").level == 100, s.v("gene").level)
+    s.g["_hvac_turn_off"] = off; s.c.run(400); check("later at fan position", s.v("gene").level == 30, s.v("gene").level)
+    check("no crashes", not s.crashes, s.crashes[:2])
+
+
 for f in (normal, lost_pairing, lost_dead, acked_not_moved, stuck_closed, obstructed, dead_sensors,
           one_dead_sensor, bypass, silent, superseded, disabled,
           closes_early, stranger, rejoin_vent_new, limit_survives_restart,
@@ -1124,7 +1177,7 @@ for f in (normal, lost_pairing, lost_dead, acked_not_moved, stuck_closed, obstru
           mode_off, crash_recovery, reload_after_heat, disabled_mid_retry, link_lost, mode_flip,
           entity_missing, cool_lockout, reload_fan, min_run_restart, silent_sensor,
           control_lost, handover_vents, after_bypass, reload_link_down, lost_off_command, failed_start_delay,
-          mode_change_now, stuck_station_reload):
+          mode_change_now, stuck_station_reload, failed_stop, lockout_in_pause, vents_in_delay):
     scenario(f)
 print(f"\n{SRC}: {'all checks passed' if not fails else str(fails) + ' FAILED'}")
 sys.exit(bool(fails))

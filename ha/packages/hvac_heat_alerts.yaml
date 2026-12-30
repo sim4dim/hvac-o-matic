@@ -39,7 +39,8 @@ template:
           {% endfor %}
           {{ ns.cold and is_state('input_select.hvac_mode', 'HEAT')
              and not is_state('switch.hvac_controller_heat', 'on')
-             and not is_state('switch.hvac_controller_bypass', 'on') }}
+             and not is_state('switch.hvac_controller_bypass', 'on')
+             and not is_state('binary_sensor.hvac_controller_safety_fault', 'on') }}
         attributes:
           title: "HEAT IS NOT RUNNING"
           message: >
@@ -81,8 +82,8 @@ template:
             At least 3° below the setpoint for 90 min: {{ ns.l | join(', ') }}.
             Furnace relay: {{ states('switch.hvac_controller_heat') }}.
 
-      # Whatever the mode or setpoints say. The only alert that breaks through
-      # silent mode.
+      # Whatever the mode or setpoints say. Breaks through silent mode, like the
+      # safety shutdown below.
       - name: "HVAC House Freezing Risk"
         unique_id: hvac_house_freezing_risk
         device_class: problem
@@ -185,6 +186,21 @@ template:
             {{ states('sensor.gw1000_indoor_temperature') }}°, so the first floor may get too
             cold or too warm. Check the GW1000 and its probe.
 
+      # Overheat or overpressure. No delay: the ESP32 has already seen it for 60 s. It
+      # keeps everything off for 15 min, then the Pearl takes over until the Bypass
+      # switch is turned off.
+      - name: "HVAC Safety Shutdown"
+        unique_id: hvac_safety_shutdown
+        device_class: problem
+        state: "{{ is_state('binary_sensor.hvac_controller_safety_fault', 'on') }}"
+        attributes:
+          title: "FURNACE SHUT DOWN FOR SAFETY"
+          message: >
+            {% set why = states('sensor.hvac_controller_safety_fault_reason') %}
+            Cause: {{ why if why not in ['unknown', 'unavailable', ''] else 'overheating or high duct pressure' }}.
+            It stays off for 15 min, then the Pearl thermostat runs it. Check the filter and that
+            vents are open. To give control back to keenect, turn off the controller's Bypass switch.
+
       # The ESP32 raises this fault after 5 min without a reading. The supply
       # temperature in HA then stays at its last value, so "No Warm Air" is blind too.
       - name: "HVAC Supply Sensor Dead"
@@ -196,8 +212,7 @@ template:
           title: "Supply air sensor is dead"
           message: >
             The furnace controller has had no supply air reading for 10 min. Heating goes on,
-            but the controller's 160° cutoff and the AC freeze protection do not work, and the
-            AC may refuse to start. Check the sensor in the supply duct and its wiring.
+            but the controller's 160° cutoff and the AC freeze protection do not work. Check the sensor in the supply duct and its wiring.
 
       - name: "HVAC Keenect Not In Control"
         unique_id: hvac_keenect_not_in_control
@@ -232,6 +247,7 @@ automation:
           - binary_sensor.hvac_room_cold
           - binary_sensor.hvac_house_freezing_risk
           - binary_sensor.hvac_no_warm_air
+          - binary_sensor.hvac_safety_shutdown
           - binary_sensor.hvac_controller_offline
           - binary_sensor.hvac_heating_switched_off
           - binary_sensor.hvac_first_floor_register_offline
@@ -250,7 +266,8 @@ automation:
             tag: "{{ trigger.entity_id }}"
             push:
               interruption-level: >-
-                {{ 'critical' if trigger.entity_id == 'binary_sensor.hvac_house_freezing_risk' else 'time-sensitive' }}
+                {{ 'critical' if trigger.entity_id in ['binary_sensor.hvac_house_freezing_risk',
+                                                       'binary_sensor.hvac_safety_shutdown'] else 'time-sensitive' }}
 
   - alias: "HVAC Heat Problem Cleared"
     id: hvac_heat_problem_cleared
