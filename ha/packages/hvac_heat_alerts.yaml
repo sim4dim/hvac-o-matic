@@ -10,6 +10,9 @@
 # one repeats every 3 h while anything is still wrong. To add an alert, add a
 # sensor and list it in the three automations.
 #
+# A bedroom whose sensor the GW1000 does not hear (signal 0) is left out: HA keeps
+# showing its last temperature. Housekeeping's automation reports the dead sensor.
+#
 # Not covered: Home Assistant itself (or its internet access) being down.
 
 template:
@@ -31,6 +34,7 @@ template:
             {% set t = states(s) | float(none) %}
             {% set sp = states('input_number.' ~ z ~ '_heat_setpoint') | float(none) %}
             {% if t is not none and sp is not none and t <= sp - 0.5
+                  and states(s | replace('_temp_ch', '_signal_ch')) != '0'
                   and hold.get(z, 0) < as_timestamp(now()) %}{% set ns.cold = true %}{% endif %}
           {% endfor %}
           {{ ns.cold and is_state('input_select.hvac_mode', 'HEAT')
@@ -55,7 +59,8 @@ template:
                           ('mbr', 'sensor.gw1000_temp_ch4'), ('first_floor', 'sensor.gw1000_indoor_temperature')] %}
             {% set t = states(s) | float(none) %}
             {% set sp = states('input_number.' ~ z ~ '_heat_setpoint') | float(none) %}
-            {% if t is not none and sp is not none and t <= sp - 3 %}{% set ns.cold = true %}{% endif %}
+            {% if t is not none and sp is not none and t <= sp - 3
+                  and states(s | replace('_temp_ch', '_signal_ch')) != '0' %}{% set ns.cold = true %}{% endif %}
           {% endfor %}
           {{ ns.cold and is_state('input_select.hvac_mode', 'HEAT') }}
         attributes:
@@ -68,7 +73,8 @@ template:
                                ('first_floor', 'sensor.gw1000_indoor_temperature', 'First floor')] %}
               {% set t = states(s) | float(none) %}
               {% set sp = states('input_number.' ~ z ~ '_heat_setpoint') | float(none) %}
-              {% if t is not none and sp is not none and t <= sp - 3 %}
+              {% if t is not none and sp is not none and t <= sp - 3
+                  and states(s | replace('_temp_ch', '_signal_ch')) != '0' %}
                 {% set ns.l = ns.l + [n ~ ' ' ~ t ~ '° (set to ' ~ sp | round(0) | int ~ '°)'] %}
               {% endif %}
             {% endfor %}

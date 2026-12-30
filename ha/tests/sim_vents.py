@@ -905,6 +905,50 @@ def min_run_restart(s):
             check("no crashes", not s.crashes, s.crashes[:2])
 
 
+def silent_sensor(s):
+    """40. The GW1000 stops hearing Ben's sensor; HA keeps showing its last temperature"""
+    class Value(str):
+        last_changed = None
+
+    def start(temp):
+        s = Sim(); real(s, "_eval_zone", "_hvac_turn_off", "_hvac_turn_on", "_hvac_push"); esp32(s, heartbeats(s))
+        real(s, "_zone_temp"); s.states["input_select.hvac_mode"] = "HEAT"
+        s.g["_get_climate_attr"] = lambda e, a: 64.0 if a == "temperature" else None
+        s.g["_hysteresis"] = lambda: 1.0
+        s.states["sensor.gw1000_barometric_pressure"] = "29.4"
+        for zn, ch, t in (("ben", 7, temp), ("gene", 6, "65"), ("mbr", 4, "65")):
+            s.g["ZONES"][zn].update(temp_sensor=f"sensor.gw1000_temp_ch{ch}", thermostat=zn)
+            s.states[f"sensor.gw1000_temp_ch{ch}"] = t
+            signal(s, ch, "4")
+        apply = s.g["_apply_zone_vents"]
+
+        def vents(results):
+            apply(results)
+            for zn, r in results.items():
+                if r["op"] == "IDLE" and r["old"] != "IDLE":
+                    s.g["_set_vent"](zn, 0)
+        s.g["_apply_zone_vents"] = vents
+        s.c.run(120)
+        return s
+
+    def signal(s, ch, v):
+        v = Value(v); t = s.c.now; v.last_changed = types.SimpleNamespace(timestamp=lambda: t)
+        s.states[f"sensor.gw1000_signal_ch{ch}"] = v
+    s = start("63.0"); check("Ben heats", s.relay[0])
+    signal(s, 7, "0"); s.c.run(600); signal(s, 7, "4"); s.c.run(1800)
+    check("one missed check: heat goes on", s.relay[0])
+    signal(s, 7, "0"); s.c.run(1190); check("still on after 19 min of silence", s.relay[0])
+    s.c.run(40); check("off after 20 min", not s.relay[0])
+    s.c.run(600); check("vent at fan position, room not shown as heating",
+                        (s.v("ben").level, s.st["zone_states"]["ben"]) == (30, "IDLE"), (s.v("ben").level, s.st["zone_states"]))
+    s.states["sensor.gw1000_temp_ch6"] = "63"; s.c.run(300)
+    check("Gene heats as usual", s.relay[0] and s.v("gene").level == 100 and s.v("ben").level == 30)
+    s.states["sensor.gw1000_temp_ch6"] = "65.2"; s.c.run(300); check("and stops", not s.relay[0])
+    check("backup thermostat not called in", not s.esp_bypass)
+    signal(s, 7, "4"); s.c.run(200); check("sensor heard again: Ben heats", s.relay[0] and s.v("ben").level == 100)
+    check("no crashes", not s.crashes, s.crashes[:2])
+
+
 for f in (normal, lost_pairing, lost_dead, acked_not_moved, stuck_closed, obstructed, dead_sensors,
           one_dead_sensor, bypass, silent, superseded, disabled,
           closes_early, stranger, rejoin_vent_new, limit_survives_restart,
@@ -912,7 +956,7 @@ for f in (normal, lost_pairing, lost_dead, acked_not_moved, stuck_closed, obstru
           strain_other, strain_cooling, hold_basic, hold_warming, hold_open_vent, hold_cold, hold_power_cycle,
           hold_not_burning, warmup_optional, eta_to_start,
           mode_off, crash_recovery, reload_after_heat, disabled_mid_retry, link_lost, mode_flip,
-          entity_missing, cool_lockout, reload_fan, min_run_restart):
+          entity_missing, cool_lockout, reload_fan, min_run_restart, silent_sensor):
     scenario(f)
 print(f"\n{SRC}: {'all checks passed' if not fails else str(fails) + ' FAILED'}")
 sys.exit(bool(fails))

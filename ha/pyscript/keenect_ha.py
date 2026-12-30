@@ -6,6 +6,12 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.8.6 — a silent bedroom sensor is not trusted (2026-12-30):
+- HA keeps the last temperature of a dead GW1000 sensor (37.2°F for 61 h in Nov
+  2026), so its room heated without end or never. When the GW1000 has not heard it
+  for SENSOR_SILENT_SECONDS, the room counts as having no temperature: no heat call,
+  vent at fan position, other rooms as usual. The phone alert is housekeeping's.
+
 Version: 2.8.5 — fixes from a third outside review (2026-12-30):
 - A relay entity missing in HA at the moment of a start (reload of the ESPHome
   integration) left hvac_on=True without heat until a restart, while the heartbeat
@@ -778,6 +784,9 @@ BYPASS_OPEN_RETRY_SECONDS = 180  # keep re-sending "open" this long after bypass
 # (180s): "unavailable" means the room temperatures are frozen.
 GW1000_ALIVE_ENTITY = "sensor.gw1000_barometric_pressure"
 GW1000_FROZEN_SECONDS = 300
+# Signal 0 = the GW1000 does not hear that room's sensor. Read every 10 min; a single
+# 0 is normal (Ben's room, twice in 10 days), so it has to last.
+SENSOR_SILENT_SECONDS = 1200
 
 # Setpoint change tracking — maps input_number to (zone, heat/cool)
 # Populated dynamically by _build_derived_maps() at startup
@@ -1227,10 +1236,24 @@ def _gw1000_frozen():
     return now - _st["gw_lost_since"] >= GW1000_FROZEN_SECONDS
 
 
+def _sensor_silent(sensor):
+    """True when the GW1000 no longer hears this room sensor (bedrooms only: the
+    first floor is the GW1000's own probe, which has no signal reading)."""
+    if not sensor.startswith("sensor.gw1000_temp_ch"):
+        return False
+    try:
+        signal = state.get(sensor.replace("_temp_", "_signal_"))
+    except NameError:
+        return False  # cannot tell, keep trusting the sensor
+    return signal == "0" and time_mod.time() - signal.last_changed.timestamp() >= SENSOR_SILENT_SECONDS
+
+
 def _zone_temp(zone):
     """Room temperature, or None if missing or known to be frozen."""
     sensor = str(zone["temp_sensor"])
     if sensor.startswith("sensor.gw1000_") and _gw1000_frozen():
+        return None
+    if _sensor_silent(sensor):
         return None
     return _float(sensor)
 
@@ -2966,6 +2989,7 @@ def _eval_master_pass():
                 log.warning(f"keenect: sensor dead - {zn} None {fc}x, moving vent to neutral ({fan_vo})")
                 _set_vent(zn, fan_vo)
                 _st["sensor_fail_parked"] = True
+                _st["zone_states"][zn] = "IDLE"  # else it shows, and counts as, heating
 
     # Emergency: ALL zones returning None while HVAC is on
     if len(none_zones) == len(ZONES) and _st.get("hvac_on"):
@@ -4834,7 +4858,7 @@ def _check_sensor_jumps(now):
         except Exception as e:
             log.warning(f"keenect: anomaly history query failed for {zone_name}: {e}")
             temps = []
-        if len(temps) < 4 or _float(zone["temp_sensor"]) is None:
+        if len(temps) < 4 or _zone_temp(zone) is None:
             unchecked.append(zone_name)
             continue
         change = temps[-1] - temps[-4]
@@ -4866,7 +4890,7 @@ def _detect_anomalies(now):
     mode = _hvac_mode()
     for zone_name, tr in _st["eta_track"].items():
         zone = ZONES.get(zone_name)
-        temp = _float(zone["temp_sensor"]) if zone else None
+        temp = _zone_temp(zone) if zone else None
         minutes = (now - tr["t"]) / 60.0
         if temp is None or tr["op"] not in ("HEATING", "COOLING") or min(minutes, on_min) < NOT_WARMING_MIN:
             continue
