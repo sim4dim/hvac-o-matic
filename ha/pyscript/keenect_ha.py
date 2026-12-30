@@ -6,6 +6,18 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.8.5 — fixes from a third outside review (2026-12-30):
+- A relay entity missing in HA at the moment of a start (reload of the ESPHome
+  integration) left hvac_on=True without heat until a restart, while the heartbeat
+  looked healthy. A missing entity now counts as offline, and an unfinished start
+  is done again. A fan push that fails no longer cancels the start: the ESP32 turns
+  the fan on with heat and cool.
+- The AC lockout ended after 45 min of an unchanged outdoor reading, also when it
+  really was that cold. When the station cannot be trusted, the forecast decides.
+- A reload during a run no longer switches the fan off.
+- The minimum run counts from the relay's real start, also when the ESP32 ended a
+  run by itself (4 h limit, coil freeze) and started again later.
+
 Version: 2.8.4 — fixes from two outside reviews (2026-12-29):
 - HA loses the ESP32 while MQTT still works: the heartbeat is held after
   RELAYS_LOST_SECONDS, so the backup thermostat takes over. Before, heat that was
@@ -721,6 +733,8 @@ ESPHOME_MIRROR_MAP = {
 }
 
 OUTDOOR_TEMP_ENTITY = "sensor.weewx_outdoor_temperature"
+OUTDOOR_STUCK_SECONDS = 2700  # unchanged this long -> ask the forecast instead
+WEATHER_ENTITY = "weather.forecast_home"
 
 # Supply/return duct sensors (ESPHome hvac-controller)
 SUPPLY_TEMP_ENTITY = "sensor.hvac_controller_supply_temperature"
@@ -1414,7 +1428,10 @@ def _hvac_push(button):
     for action, entity in actions:
         # L9: check switch availability before issuing command — unavailable switch
         # must count as a failure so the push_fail_count / auto-disable logic engages.
-        sw_state = state.get(entity)
+        try:
+            sw_state = state.get(entity)
+        except NameError:  # the entity does not exist, e.g. while ESPHome reloads
+            sw_state = None
         if sw_state in ("unavailable", "unknown", None):
             log.error(f"keenect: ESPHome {entity} offline (state={sw_state}), treating as push failure")
             failed.append(entity)
@@ -1469,6 +1486,21 @@ def _outdoor_temp():
     return val
 
 
+def _lockout_temp():
+    """Outdoor temperature for the AC lockout, or None if unknown (AC allowed).
+    The station counts while its reading is plausible and moves: a dead one stuck at
+    38.5°F once blocked the AC in warm weather. Otherwise the forecast decides.
+    (HA ignores unchanged MQTT readings, so steady weather looks like a dead station.)"""
+    ot = _outdoor_temp()
+    if (ot is not None and -20 <= ot <= 130
+            and time_mod.time() - _st["outdoor_temp_last_changed"] <= OUTDOOR_STUCK_SECONDS):
+        return ot
+    try:
+        return float(state.getattr(WEATHER_ENTITY)["temperature"])
+    except Exception:
+        return None
+
+
 def _hvac_turn_on():
     """Activate HVAC in current mode."""
     mode = _hvac_mode()
@@ -1487,27 +1519,11 @@ def _hvac_turn_on():
         return
 
     if mode == "COOL":
-        ot = _outdoor_temp()
+        ot = _lockout_temp()
         lockout = _cool_lockout_temp()
-        if ot is None:
-            pass  # unavailable already fails open — allow cooling
-        elif ot < -20 or ot > 130:
-            log.warning(
-                f"keenect: cool-lockout SKIPPED - outdoor temp {ot}°F is implausible "
-                f"(< -20 or > 130), treating as unknown"
-            )
-        else:
-            # Check staleness: if temp hasn't changed in > 45 min, treat as stale/frozen
-            last_changed = _st.get("outdoor_temp_last_changed", 0.0)
-            age = time_mod.time() - last_changed if last_changed else None
-            if age is not None and age > 2700:  # 45 * 60 = 2700s
-                log.warning(
-                    f"keenect: cool-lockout SKIPPED - outdoor temp {ot}°F unchanged for "
-                    f"{age/60:.0f}min (stale/frozen sensor), treating as unknown"
-                )
-            elif ot < lockout:
-                log.warning(f"keenect: COOL blocked - outdoor temp {ot}°F < {lockout}°F")
-                return
+        if ot is not None and ot < lockout:
+            log.warning(f"keenect: COOL blocked - outdoor temp {ot}°F < {lockout}°F")
+            return
     # If already on in a different mode, turn off first
     if _st["hvac_on"] and (
         (mode == "HEAT" and _st["main_state"] == "COOLING") or
@@ -1535,17 +1551,17 @@ def _hvac_turn_on():
     _st["hvac_on"] = True
 
     if mode == "HEAT":
-        ok1 = _hvac_push(2)        # heatOn
-        ok2 = _hvac_push(6)        # fanOn
-        if not ok1 or not ok2:
+        ok = _hvac_push(2)         # heatOn
+        _hvac_push(6)              # fanOn; the ESP32 does it too
+        if not ok:
             log.error("keenect: HVAC HEAT on push failed, not updating state")
             _st["hvac_on"] = False
             return
         _st["main_state"] = "HEATING"
     elif mode == "COOL":
-        ok1 = _hvac_push(4)        # coolOn
-        ok2 = _hvac_push(6)        # fanOn
-        if not ok1 or not ok2:
+        ok = _hvac_push(4)         # coolOn
+        _hvac_push(6)              # fanOn; the ESP32 does it too
+        if not ok:
             log.error("keenect: HVAC COOL on push failed, not updating state")
             _st["hvac_on"] = False
             return
@@ -3041,6 +3057,9 @@ def _eval_master_pass():
         if _st["hvac_on"] and _st["main_state"] == {"HEAT": "COOLING", "COOL": "HEATING"}.get(mode):
             # Mode changed during the minimum run, which refused the shutoff then.
             _hvac_turn_off()
+        if _st["hvac_on"] and _st["main_state"] == "IDLE":
+            log.warning("keenect: unfinished HVAC start found, starting again")
+            _st["hvac_on"] = False
         if not _st["hvac_on"]:
             log.info(f"keenect: activating HVAC for {demanding} zones")
             _hvac_turn_on()
@@ -3219,6 +3238,7 @@ def _update_status():
     else:
         status = _st["main_state"]
     ot = _outdoor_temp()
+    lockout_temp = _lockout_temp()
     try:
         state.set("sensor.keenect_status", status, {
             "friendly_name": "Keenect Status",
@@ -3227,7 +3247,7 @@ def _update_status():
             "recirc_active": _st["recirc_active"],
             "circulating": _circ_enabled(),
             "outdoor_temp": ot,
-            "cool_lockout": ot is not None and ot < _cool_lockout_temp(),
+            "cool_lockout": lockout_temp is not None and lockout_temp < _cool_lockout_temp(),
             "warmup_sensor_available": _st.get("_warmup_sensors_ok", True),
             "airflow_relief": _st["airflow_relief"],
             # zone -> end time (epoch); read by hvac_heat_alerts.yaml
@@ -3863,8 +3883,9 @@ def on_startup():
             _hvac_push(3)  # heatOff — confirmed off, and persisted state agrees
         if cool_state == "off" and was_main_state != "COOLING":
             _hvac_push(5)  # coolOff — confirmed off, and persisted state agrees
-        if not _circ_enabled():
-            _hvac_push(7)  # fanOff
+        if (not _circ_enabled() and heat_state == "off" and cool_state == "off"
+                and was_main_state not in ("HEATING", "COOLING")):
+            _hvac_push(7)  # fanOff — not during a run; else the next heartbeat sets it
         safety_synced = True
 
         if was_on:
@@ -4098,6 +4119,24 @@ def on_climate_change(**kwargs):
         _eval_master()
     except Exception as e:
         log.error(f"keenect: on_climate_change crashed: {e}")
+
+
+@state_trigger("switch.hvac_controller_heat", "switch.hvac_controller_cool")
+def on_relay_change(**kwargs):
+    """Minimum run: count from the relay's real start. The ESP32 can end a run by
+    itself and start again later. Only off<->on counts, not a lost and regained link."""
+    try:
+        running = {"HEATING": "switch.hvac_controller_heat",
+                   "COOLING": "switch.hvac_controller_cool"}.get(_st["main_state"])
+        if kwargs.get("var_name") != running:
+            return
+        change = (str(kwargs.get("old_value")), str(kwargs.get("value")))
+        if change == ("off", "on"):
+            _st["last_hvac_on_time"] = time_mod.time()
+        elif change == ("on", "off"):
+            _st["last_hvac_on_time"] = 0  # nothing runs: no minimum run to protect
+    except Exception as e:
+        log.error(f"keenect: on_relay_change crashed: {e}")
 
 
 @state_trigger("input_select.hvac_mode")

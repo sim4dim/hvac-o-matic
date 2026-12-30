@@ -683,6 +683,18 @@ def crash_recovery(s):
           3 <= len([1 for e in ev if not e[1]]) <= 10 and on > 0.9 * 86400, (ev, on))
 
 
+def bare_startup(s):
+    """Leave only the furnace and vent parts of on_startup."""
+    for f in ("_build_user_cache _populate_dropdowns _restore_zone_selects _load_zone_config _build_derived_maps "
+              "_restore_setpoint_log _restore_vent_health_state _restore_saved_setpoints_state _restore_cost_state "
+              "_restore_rejoin_times _restore_eta_learned _update_setpoint_log_sensor _update_cost_sensors "
+              "_check_consistency _learn_drift_rates").split():
+        s.g[f] = lambda *a, **k: None
+    s.g["_float"] = lambda e, d=None: d
+    for z in s.g["ZONES"]:
+        s.states[f"input_boolean.away_{z}"] = "off"
+
+
 def reload_after_heat(s):
     """32. Script reload 20 s after heat off, and one while idle with a vent left open"""
     for pending in (True, False):
@@ -691,17 +703,10 @@ def reload_after_heat(s):
             s.c.run(1)
         off = s.c.now; s.c.run(20)
         ot = s.st["hvac_off_time"] if pending else None
-        for f in ("_build_user_cache _populate_dropdowns _restore_zone_selects _load_zone_config _build_derived_maps "
-                  "_restore_setpoint_log _restore_vent_health_state _restore_saved_setpoints_state _restore_cost_state "
-                  "_restore_rejoin_times _restore_eta_learned _update_setpoint_log_sensor _update_cost_sensors "
-                  "_check_consistency _learn_drift_rates").split():
-            s.g[f] = lambda *a, **k: None
-        s.g["_float"] = lambda e, d=None: d
+        bare_startup(s)
         s.g["_load_state"] = lambda: s.st.update(main_state="IDLE", hvac_on=False, hvac_off_time=ot,
                                                  vents_closed_after_off=not pending)
         s.states["switch.hvac_controller_cool"] = "off"
-        for z in s.g["ZONES"]:
-            s.states[f"input_boolean.away_{z}"] = "off"
         s.c.spawn(s.g["on_startup"]); s.c.run(off + 170 - s.c.now)
         want = 100 if pending else 0
         check(f"{'delay pending: open until it ends' if pending else 'no delay pending: closed at once'}",
@@ -721,6 +726,10 @@ def disabled_mid_retry(s):
     check("fault cleared by asking", not s.st["vent_fault"], s.st["vent_fault"])
 
 
+def relay_name(entity_id):
+    return str(entity_id).split("hvac_controller_")[-1]
+
+
 def esp32(s, out):
     """The ESP32's side: bypass after 5 min without a heartbeat, else it obeys.
     s.relay = [heat, cool]; HA sees it only while s.api is True."""
@@ -729,14 +738,26 @@ def esp32(s, out):
 
     def see(e):
         if str(e).startswith("switch.hvac_controller"):
-            on = {"heat": s.relay[0], "cool": s.relay[1], "bypass": s.esp_bypass}.get(str(e)[22:], False)
+            on = {"heat": s.relay[0], "cool": s.relay[1], "bypass": s.esp_bypass}.get(relay_name(e), False)
             return "unavailable" if not s.api else "on" if on else "off"
         return get(e)
     s.g["state"].get = see
 
+    s.cooldown_until = 0
+
+    def relay(i, on):
+        if on == s.relay[i] or on and s.c.now < s.cooldown_until:
+            return
+        s.relay[i] = on
+        if s.api and "on_relay_change" in s.g:
+            new, old = ("on", "off") if on else ("off", "on")
+            s.c.spawn(lambda: s.g["on_relay_change"](
+                var_name="switch.hvac_controller_" + ("cool" if i else "heat"), value=new, old_value=old))
+    s.set_relay = relay
+
     def push(entity_id, on):
-        if entity_id[22:] in ("heat", "cool"):
-            s.relay[entity_id.endswith("cool")] = on
+        if relay_name(entity_id) in ("heat", "cool"):
+            relay(entity_id.endswith("cool"), on)
     s.g["switch"] = types.SimpleNamespace(turn_on=lambda entity_id: push(entity_id, True),
                                           turn_off=lambda entity_id: push(entity_id, False))
 
@@ -747,7 +768,7 @@ def esp32(s, out):
             if s.esp_bypass:
                 s.esp_bypass = False
             else:
-                s.relay = [out[-1][1]["heat"], out[-1][1]["cool"]]
+                relay(0, out[-1][1]["heat"]); relay(1, out[-1][1]["cool"])
         if not s.esp_bypass and s.c.now - (out[-1][0] if out else start) > 300:
             s.esp_bypass, s.relay = True, [False, False]
     s.c.at(s.c.now + 1, tick)
@@ -794,13 +815,104 @@ def mode_flip(s):
         check("no crashes", not s.crashes, s.crashes[:2])
 
 
+def entity_missing(s):
+    """36. A relay entity does not exist for a moment when a room starts calling"""
+    def start(mode):
+        s = Sim(); real(s, "_hvac_turn_off", "_hvac_turn_on", "_hvac_push"); esp32(s, heartbeats(s))
+        s.g["_outdoor_temp"], s.g["_cool_lockout_temp"] = lambda: None, lambda: 50
+        s.mode = s.states["input_select.hvac_mode"] = mode; s.c.run(30)
+        see, s.missing = s.g["state"].get, ""
+
+        def get(e):
+            if s.missing and str(e).endswith("controller_" + s.missing):
+                raise NameError(e)
+            return see(e)
+        s.g["state"].get = get
+        return s
+    for mode, i, name in (("HEAT", 0, "heat"), ("COOL", 1, "cool"), ("HEAT", 0, "fan"), ("COOL", 1, "fan")):
+        s = start(mode); s.missing = name; s.temps["gene"] = mode + "ING"; s.c.run(20)
+        s.missing = ""; s.c.run(60)
+        check(f"{mode}, {name} entity missing for 20 s: runs within a minute after", s.relay[i], s.st["main_state"])
+        s.c.run(600); check("and still 10 min later", s.relay[i] and s.st["main_state"] == mode + "ING", s.relay)
+    s = start("HEAT"); s.missing = "fan"; s.temps["gene"] = "HEATING"; s.c.run(60); seen = []
+    for _ in range(60):
+        s.c.run(10); seen.append(s.relay[0])
+    check("fan entity missing for good: heat runs without a break", all(seen), seen.count(False))
+    s = start("HEAT"); s.st["hvac_on"] = True; s.temps["gene"] = "HEATING"; s.c.run(60)
+    check("start cut off halfway: done again", s.relay[0] and s.st["main_state"] == "HEATING", s.st["main_state"])
+
+
+def cool_lockout(s):
+    """37. Too cold for the AC, outdoor reading unchanged for hours: real, or a dead station"""
+    for what, station, forecast, want in (
+            ("cold, forecast agrees", "40.0", 41, False), ("station stuck at 38.5, forecast 76", "38.5", 76, True),
+            ("stuck, no forecast", "38.5", None, True), ("station gone, forecast cold", "unavailable", 41, False),
+            ("station gone, no forecast", "unavailable", None, True), ("warm", "80.0", 78, True)):
+        s = Sim(); real(s, "_hvac_turn_off", "_hvac_turn_on", "_hvac_push", "_update_status"); esp32(s, heartbeats(s))
+        s.mode = s.states["input_select.hvac_mode"] = "COOL"
+        s.states["sensor.weewx_outdoor_temperature"], s.states["input_number.cool_lockout_temp"] = station, "50"
+        old = s.g["state"].getattr
+        s.g["state"].getattr = lambda e: (old(e) if e != "weather.forecast_home"
+                                          else {} if forecast is None else {"temperature": forecast})
+        s.temps["gene"] = "COOLING"; s.c.run(600)
+        first = s.relay[1]; s.c.run(3 * 3600)
+        check(f"{what}: AC {'runs' if want else 'stays off'}", s.relay[1] == want, s.relay)
+        if station not in ("80.0", "unavailable"):
+            check("a fresh cold reading blocks it at first", not first)
+        shown = [a["cool_lockout"] for _, a in s.published.values() if "cool_lockout" in a]
+        check("status shows the same", shown == [not want], shown)
+        check("no crashes", not s.crashes, s.crashes[:2])
+
+
+def reload_fan(s):
+    """38. Reload: the fan is switched off only when nothing runs"""
+    for saved, heat, cool, want in (("COOLING", "off", "on", False), ("HEATING", "on", "off", False),
+                                    ("IDLE", "off", "on", False), ("IDLE", "off", "off", True),
+                                    ("COOLING", "off", "off", False), ("IDLE", "off", "unavailable", False)):
+        s = Sim(); real(s, "_hvac_push"); bare_startup(s); sent = []
+        s.g["_load_state"] = lambda: s.st.update(main_state=saved, hvac_on=saved != "IDLE")
+        states = {"heat": heat, "cool": cool, "fan": "on"}; get = s.g["state"].get
+        s.g["state"].get = lambda e: states.get(relay_name(e)) if str(e).startswith("switch.hvac_controller_") else get(e)
+        s.g["switch"] = types.SimpleNamespace(turn_on=lambda entity_id: None,
+                                              turn_off=lambda entity_id: sent.append(relay_name(entity_id)))
+        s.c.spawn(s.g["on_startup"]); s.c.run(10)
+        check(f"saved {saved}, heat {heat}, cool {cool}: fan off {'sent' if want else 'not sent'}",
+              ("fan" in sent) == want, sent)
+        check("no crashes", not s.crashes, s.crashes[:2])
+
+
+def min_run_restart(s):
+    """39. The ESP32 ends a 4 h run by itself and starts again 10 min later"""
+    for mode, i in (("COOL", 1), ("HEAT", 0)):
+        for ends in ("after the restart", "during the pause"):
+            s = Sim(); real(s, "_hvac_turn_off", "_hvac_turn_on", "_hvac_push"); esp32(s, heartbeats(s))
+            s.g["_outdoor_temp"], s.g["_cool_lockout_temp"] = lambda: None, lambda: 50
+            s.mode = s.states["input_select.hvac_mode"] = mode; s.c.run(30)
+            s.temps["gene"] = mode + "ING"; s.c.run(4 * 3600)
+            s.cooldown_until = s.c.now + 600; s.set_relay(i, False); s.c.run(300)
+            check(f"{mode}: off during the pause", not s.relay[i])
+            if ends == "during the pause":
+                s.temps["gene"] = "IDLE"; s.c.run(20)
+                check("room satisfied then: keenect lets go at once", not s.st["hvac_on"])
+                s.c.run(900); check("and it does not start again", not s.relay[i])
+                continue
+            while not s.relay[i]:
+                s.c.run(1)
+            on = s.c.now; s.c.run(15); s.temps["gene"] = "IDLE"
+            while s.relay[i] and s.c.now < on + 900:
+                s.c.run(1)
+            check("room satisfied 15 s after the restart: runs 180-200 s", 180 <= s.c.now - on <= 200, s.c.now - on)
+            check("no crashes", not s.crashes, s.crashes[:2])
+
+
 for f in (normal, lost_pairing, lost_dead, acked_not_moved, stuck_closed, obstructed, dead_sensors,
           one_dead_sensor, bypass, silent, superseded, disabled,
           closes_early, stranger, rejoin_vent_new, limit_survives_restart,
           permit_error, permit_error_open, phone_error,
           strain_other, strain_cooling, hold_basic, hold_warming, hold_open_vent, hold_cold, hold_power_cycle,
           hold_not_burning, warmup_optional, eta_to_start,
-          mode_off, crash_recovery, reload_after_heat, disabled_mid_retry, link_lost, mode_flip):
+          mode_off, crash_recovery, reload_after_heat, disabled_mid_retry, link_lost, mode_flip,
+          entity_missing, cool_lockout, reload_fan, min_run_restart):
     scenario(f)
 print(f"\n{SRC}: {'all checks passed' if not fails else str(fails) + ' FAILED'}")
 sys.exit(bool(fails))
