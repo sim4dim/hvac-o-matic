@@ -997,6 +997,7 @@ _st = {
     "crash_retry_wait": CRASH_RETRY_SECONDS,
     "gw_lost_since": None,      # GW1000_ALIVE_ENTITY unavailable since
     "temps_lost_since": None,   # every zone temperature missing since
+    "relay_seen": {},           # last definite state of the ESP32 switches
     "stop_wanted": False,       # a shutoff failed: do not ask for heat or cool meanwhile
     "relays_lost_since": None,  # furnace relays unavailable in HA since
     "heartbeat_held": False,
@@ -1237,9 +1238,18 @@ def _enabled():
 def _relay_state(name):
     """State of an ESP32 switch, or None if HA does not have the entity."""
     try:
-        return state.get(f"switch.hvac_controller_{name}")
+        s = state.get(f"switch.hvac_controller_{name}")
     except NameError:
         return None
+    if s in ("on", "off"):
+        _st["relay_seen"][name] = str(s)
+    return s
+
+
+def _relay_last(name):
+    """The same, but the last known state while HA cannot see the switch."""
+    s = _relay_state(name)
+    return s if s in ("on", "off") else _st["relay_seen"].get(name)
 
 
 def _bypass_active():
@@ -1653,7 +1663,7 @@ def _hvac_turn_off(emergency=False):
     """Shut down HVAC with proper sequence.
     emergency=True bypasses min-run check (keenect disabled, or mode changed)."""
     # Min-run protection: don't turn off too quickly after turning on
-    relay = _relay_state({"HEATING": "heat", "COOLING": "cool"}.get(_st["main_state"], "heat"))
+    relay = _relay_last({"HEATING": "heat", "COOLING": "cool"}.get(_st["main_state"], "heat"))
     if not emergency and _st["last_hvac_on_time"] > 0 and relay != "off":  # "off": start refused by the ESP32
         run_elapsed = time_mod.time() - _st["last_hvac_on_time"]
         mode = _hvac_mode()
@@ -3101,6 +3111,19 @@ def _eval_master_pass():
     except Exception as e:
         log.error(f"keenect: heat hold check crashed: {e}")  # heating goes on without it
 
+    # The relays, once HA sees them again: nothing may run that keenect did not start.
+    if not _st["hvac_on"]:
+        if _relay_state("heat") == "on":
+            _hvac_push(3)
+        if _relay_state("cool") == "on":
+            _hvac_push(5)
+
+    # Mode changed and the shutoff did not work, or a reload missed the change: again,
+    # and before the vents move for the new mode.
+    wrong = {"HEAT": "COOLING", "COOL": "HEATING"}.get(_hvac_mode())
+    if _st["hvac_on"] and _st["main_state"] == wrong:
+        _hvac_turn_off(emergency=True)
+
     # Pass 2: apply vent actions with complete picture (order-independent)
     _apply_zone_vents(results)
     try:
@@ -3138,12 +3161,10 @@ def _eval_master_pass():
             return True
         if _st["recirc_active"]:
             _stop_recirc("Zone demand")
-        _st["stop_wanted"] = False
-        if _st["hvac_on"] and _st["main_state"] == {"HEAT": "COOLING", "COOL": "HEATING"}.get(mode):
-            # The shutoff on the mode change did not work: again.
-            _hvac_turn_off(emergency=True)
+        if _st["main_state"] != wrong:
+            _st["stop_wanted"] = False
         if (_st["hvac_on"] and _st["main_state"] == "COOLING"
-                and _relay_state("cool") == "off" and _cool_locked_out()):
+                and _relay_last("cool") == "off" and _cool_locked_out()):
             log.warning("keenect: the ESP32 stopped the AC and it is too cold outside now - ending the run")
             _hvac_turn_off(emergency=True)
         if _st["hvac_on"] and _st["main_state"] == "IDLE":
@@ -5113,7 +5134,7 @@ def keenect_heartbeat():
             pass
     mode = _hvac_mode()
     # The lockout may have come up since the last evaluation: no restart then either.
-    cool_ok = not _st["stop_wanted"] and not (_relay_state("cool") == "off" and _cool_locked_out())
+    cool_ok = not _st["stop_wanted"] and not (_relay_last("cool") == "off" and _cool_locked_out())
     payload = json_mod.dumps({
         # Never ask for heat/cool while disabled or in another mode, whatever
         # main_state says: it stays HEATING when the shutoff could not be sent.

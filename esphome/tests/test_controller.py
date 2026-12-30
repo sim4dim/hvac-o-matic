@@ -96,6 +96,10 @@ RUNS = {
 }
 
 
+EXITS = [f"exit{k}" for k in range(40)]
+RUNS.update({n: "1:idle;" + "".join(f"{t}:byp1;{t + 5}:byp0;" for t in range(340, 3200, 325)) + "3250:end" for n in EXITS})
+
+
 def main():
     patch_clock()
     prog = build()
@@ -128,6 +132,9 @@ def main():
     check("dead", "a sensor that dies cold does not stop the AC", "COOL" in at(R["dead"][0], 2390))
     st, _ = R["deadfreeze"]; c = first(st, "COOL", 1150)
     check("deadfreeze", "real freeze, then no readings: off until a warm reading", c and 1600 <= c <= 1730, c)
+    # The 30 s safety check falls at a random moment of each of these 360 exits.
+    bad = [(n, x) for n in EXITS for x, w in R[n][0] if "esp" in w and "bypass" not in w and "Y-esp" not in w]
+    check("exit", "leaving bypass never leaves Y with the Pearl", not bad, bad[:4])
     st, _ = R["cancel"]; p = first(st, "pearl", 500)
     check("cancel", "Bypass off during the pause changes nothing", p and 1350 <= p <= 1430 and first(st, "HEAT", 500) is None, p)
     check("deadlate", "sensor dies after 2.5 min of cold: no lockout", "COOL" in at(R["deadlate"][0], 2390))

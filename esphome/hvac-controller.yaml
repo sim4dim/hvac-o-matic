@@ -716,6 +716,13 @@ switch:
             # Not in bypass: nothing to end, above all not a safety pause.
             - lambda: 'ESP_LOGW("bypass", "Cannot exit bypass - not in bypass, or the physical toggle overrides");'
           else:
+            # First, so that the safety check does not release Y during the delays below
+            - lambda: |-
+                // The Pearl may have run until now, or this is a boot and nobody knows:
+                // the short-cycle guards start here.
+                uint32_t _t = millis(); if (_t == 0) _t = 1;
+                id(heat_last_off) = _t;
+                id(cool_last_off) = _t;
             - switch.turn_on: changeover_w
             - delay: 200ms
             - switch.turn_on: changeover_y
@@ -723,11 +730,6 @@ switch:
             - switch.turn_on: changeover_g
             - output.turn_off: warning_led
             - lambda: |-
-                // The Pearl may have run until now, or this is a boot and nobody knows:
-                // the short-cycle guards start here.
-                uint32_t _t = millis(); if (_t == 0) _t = 1;
-                id(heat_last_off) = _t;
-                id(cool_last_off) = _t;
                 id(bypass_from_heartbeat) = false;
                 id(safety_fault) = false;
                 id(bypass_sw).publish_state(false);

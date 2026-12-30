@@ -1167,6 +1167,25 @@ def safety_pause(s):
     s.temps["gene"] = "HEATING"; s.c.run(300); check("fault cleared: keenect heats", s.relay[0])
 
 
+def blind(s):
+    """55. The link drops at a bad moment (MQTT still works)"""
+    s = linked(); s.cooldown_until = s.c.now + 120; s.temps["gene"] = "HEATING"; s.c.run(60); s.api = False
+    s.c.run(5); s.temps["gene"] = "IDLE"; ran = []
+    for _ in range(600):
+        s.c.run(1); ran.append(s.relay[0])
+    check("refused start, link lost, room satisfied: no heat afterwards", not any(ran), sum(ran))
+    s = linked(); s.temps["gene"] = "HEATING"; s.c.run(600); s.api = False; s.c.run(100); s.mqtt = False; s.c.run(115)
+    s.temps["gene"] = "IDLE"; s.c.run(5); s.api = True; s.c.run(20)
+    check("link back after 220 s, room satisfied, MQTT gone: heat off within 20 s", not s.relay[0])
+    ran = []
+    for at in range(0, 64, 2):
+        s = linked("COOL"); cold = [51.0]; s.g["_lockout_temp"] = lambda: cold[0]
+        s.temps["gene"] = "COOLING"; s.c.run(700); s.cooldown_until = s.c.now + 600; s.set_relay(1, False)
+        s.c.run(598 + at); on = s.relay[1]; s.api = False; cold[0] = 49.0; s.c.run(100); s.api = True; s.c.run(200)
+        ran.append(s.relay[1] and not on)
+    check("AC pause ends without a link at 49°F: stays off", not any(ran), sum(ran))
+
+
 def cold_snap(s):
     """54. 51°F to 49°F between the last evaluation and the heartbeat that would restart the AC"""
     ran = []
@@ -1218,7 +1237,7 @@ for f in (normal, lost_pairing, lost_dead, acked_not_moved, stuck_closed, obstru
           entity_missing, cool_lockout, reload_fan, min_run_restart, silent_sensor,
           control_lost, handover_vents, after_bypass, reload_link_down, lost_off_command, failed_start_delay,
           mode_change_now, stuck_station_reload, failed_stop, lockout_in_pause, vents_in_delay,
-          refused_start, safety_pause, cold_snap):
+          refused_start, safety_pause, cold_snap, blind):
     scenario(f)
 print(f"\n{SRC}: {'all checks passed' if not fails else str(fails) + ' FAILED'}")
 sys.exit(bool(fails))
