@@ -161,6 +161,24 @@ template:
             Pearl thermostat takes over after about 10 min.
             Check the GW1000, its MQTT service and the broker.
 
+      # The first floor is read by the GW1000's own probe. The bedroom sensors have
+      # their own alerts in housekeeping's automations.yaml (battery low, gone silent).
+      # A dead sensor keeps its last value in sensor.gw1000_*, so this looks at the
+      # copy that turns unavailable when the payload no longer has the reading.
+      - name: "HVAC First Floor Sensor Dead"
+        unique_id: hvac_first_floor_sensor_dead
+        device_class: problem
+        delay_on: "00:10:00"
+        state: >
+          {{ states('sensor.gw1000_barometric_pressure') not in ['unavailable', 'unknown']
+             and not 30 < states('sensor.ecowitt_indoor_temperature') | float(-999) < 120 }}
+        attributes:
+          title: "First-floor sensor is dead"
+          message: >
+            No valid first-floor temperature for 10 min. keenect still uses the last value,
+            {{ states('sensor.gw1000_indoor_temperature') }}°, so the first floor may get too
+            cold or too warm. Check the GW1000 and its probe.
+
       - name: "HVAC Keenect Not In Control"
         unique_id: hvac_keenect_not_in_control
         device_class: problem
@@ -198,6 +216,7 @@ automation:
           - binary_sensor.hvac_heating_switched_off
           - binary_sensor.hvac_first_floor_register_offline
           - binary_sensor.hvac_room_temperatures_lost
+          - binary_sensor.hvac_first_floor_sensor_dead
           - binary_sensor.hvac_keenect_not_in_control
           - binary_sensor.hvac_vent_not_opening
         to: "on"
