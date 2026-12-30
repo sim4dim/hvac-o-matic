@@ -131,29 +131,15 @@ views:
                       - entity: input_boolean.away_gene
                         name: Away Mode
 
-      # Row 2b: space heaters (generic_thermostat entities owned by the
+      # Row 2b: master bath space heater (generic_thermostat owned by the
       # housekeeping project, auto-enabled below 40°F outside). Display only:
-      # keenect does not control them. Office and master bath are keenect
-      # passive zones (overnight heat-loss numbers only).
+      # keenect does not control it. Office and master bath are keenect
+      # passive zones (overnight heat-loss numbers only). The office heater has
+      # had no thermostat since 2026-12-29, so it has no card here.
       - type: grid
         columns: 2
         square: false
         cards:
-          - type: vertical-stack
-            cards:
-              - type: thermostat
-                show_current_as_primary: true
-                entity: climate.office_heat
-                name: Office Heater
-                features:
-                  - type: target-temperature
-                  - type: climate-hvac-modes
-                    hvac_modes: [heat, "off"]
-              - type: entities
-                entities:
-                  - entity: sensor.office_heat_power
-                    name: Power
-
           - type: vertical-stack
             cards:
               - type: thermostat
