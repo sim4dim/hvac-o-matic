@@ -185,6 +185,20 @@ template:
             {{ states('sensor.gw1000_indoor_temperature') }}°, so the first floor may get too
             cold or too warm. Check the GW1000 and its probe.
 
+      # The ESP32 raises this fault after 5 min without a reading. The supply
+      # temperature in HA then stays at its last value, so "No Warm Air" is blind too.
+      - name: "HVAC Supply Sensor Dead"
+        unique_id: hvac_supply_sensor_dead
+        device_class: problem
+        delay_on: "00:05:00"
+        state: "{{ is_state('binary_sensor.hvac_controller_supply_sensor_fault', 'on') }}"
+        attributes:
+          title: "Supply air sensor is dead"
+          message: >
+            The furnace controller has had no supply air reading for 10 min. Heating goes on,
+            but the controller's 160° cutoff and the AC freeze protection do not work, and the
+            AC may refuse to start. Check the sensor in the supply duct and its wiring.
+
       - name: "HVAC Keenect Not In Control"
         unique_id: hvac_keenect_not_in_control
         device_class: problem
@@ -223,6 +237,7 @@ automation:
           - binary_sensor.hvac_first_floor_register_offline
           - binary_sensor.hvac_room_temperatures_lost
           - binary_sensor.hvac_first_floor_sensor_dead
+          - binary_sensor.hvac_supply_sensor_dead
           - binary_sensor.hvac_keenect_not_in_control
           - binary_sensor.hvac_vent_not_opening
         to: "on"
