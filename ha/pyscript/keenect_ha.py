@@ -6,6 +6,17 @@ Controls Keen smart vents as ZHA covers (HA's own Zigbee radio).
 HVAC furnace controlled via the ESP32 ESPHome switches.
 First floor servo register controlled via ESPHome native API (number entity).
 
+Version: 2.8.9 — four rare cases from the outside reviews (2026-12-31):
+- A room stays in control when one of its entities is missing at startup or its saved
+  record is damaged: the saved entity, else the built-in one, is used. What is still
+  missing after ZONE_CHECK_SECONDS is reported by phone.
+- Away switched off while the script was not running: the setpoints from before Away
+  come back at startup. They used to stay at the Away values.
+- Vents wait for the blower also when circulation ends shortly after heat or AC.
+  Recirculation switched off stops at once; it used to run until the next heat call.
+- The room that calls loses its temperature for up to TEMP_GAP_SECONDS (one MQTT
+  hiccup): the furnace stays on. One missed reading used to stop it.
+
 Version: 2.8.8 — the rest of that review, mostly AC (2026-12-30):
 - A shutoff that HA could not send is also taken out of the heartbeat, so MQTT stops
   the furnace or AC. Before, the heartbeat asked for it until the bypass.
@@ -520,8 +531,27 @@ def _populate_dropdowns():
         log.error(f"keenect: failed to populate dropdowns: {e}")
 
 
-def _load_zone_config():
-    """Load zone configuration from HA helper entities."""
+def _zone_record(pfx):
+    """What _persist_zone_config saved for this slot; {} if missing or damaged."""
+    try:
+        data = json_mod.loads(state.get(f"input_text.{pfx}_persist"))
+        return data if isinstance(data, dict) and data.get("ts") else {}
+    except Exception:
+        return {}
+
+
+def _first_entity(*candidates):
+    """The first real entity id as a plain string, or None."""
+    for c in candidates:
+        if c and "." in str(c):
+            return str(c)
+    return None
+
+
+def _load_zone_config(use_saved=True):
+    """Load zone configuration from HA helper entities. A dropdown only offers
+    entities that exist right now, so with use_saved an empty one is filled from
+    the saved record, and without a usable record from _HARDCODED_ZONES."""
     global ZONES, PASSIVE_ZONES, ZONE_DEFAULTS
     zones = {}
     passive = {}
@@ -546,17 +576,25 @@ def _load_zone_config():
         vent_type = state.get(f"input_select.{pfx}_vent_type") or "light"
         vent_control = state.get(f"input_select.{pfx}_vent_control") or "Aggressive"
 
-        if not temp_sensor or temp_sensor == "(none)":
+        rec = _zone_record(pfx) if use_saved else {}
+        builtin = _HARDCODED_ZONES.get(name) if use_saved and not rec else None
+        if builtin:
+            log.warning(f"keenect: zone '{name}' has no usable saved record, built-in entities fill the gaps")
+            rec = {"ts": builtin["temp_sensor"], "th": builtin["thermostat"], "v1": builtin["vents"][0],
+                   "v2": builtin["vents"][1] if len(builtin["vents"]) > 1 else "(none)"}
+
+        # Plain strings: state.get() returns StateVal objects that carry the
+        # input_select's attributes; state.getattr() on one returns the
+        # helper's attributes instead of the vent's.
+        temp_sensor = _first_entity(temp_sensor, rec.get("ts"))
+        thermostat = _first_entity(thermostat, rec.get("th"))
+        if not temp_sensor:
             log.warning(f"keenect: zone '{name}' has no temp sensor")
             continue
-        if not thermostat or thermostat == "(none)":
+        if not thermostat:
             log.warning(f"keenect: zone '{name}' has no thermostat")
             continue
-
-        # str(): state.get() returns StateVal objects that carry the
-        # input_select's attributes; state.getattr() on one returns the
-        # helper's attributes instead of the vent's. Store plain strings.
-        vents = [str(v) for v in [vent_1, vent_2] if v and v != "(none)"]
+        vents = [v for v in [_first_entity(vent_1, rec.get("v1")), _first_entity(vent_2, rec.get("v2"))] if v]
         if not vents:
             log.warning(f"keenect: zone '{name}' has no vents")
             continue
@@ -623,6 +661,36 @@ def _load_zone_config():
     log.info(f"keenect: loaded {len(ZONES)} active zones: {list(ZONES.keys())}")
     log.info(f"keenect: loaded {len(PASSIVE_ZONES)} passive zones: {list(PASSIVE_ZONES.keys())}")
     return len(ZONES) > 0
+
+
+def _check_zone_setup():
+    """Some minutes after a start: report rooms that were left out and entities
+    that HA does not have. Later than the start, because some load slowly."""
+    task.unique("keenect_check_zone_setup")
+    task.sleep(ZONE_CHECK_SECONDS)
+    problems = []
+    try:
+        for slot in range(1, 5):
+            if not _is_on(f"input_boolean.keenect_zone_{slot}_enabled"):
+                continue
+            name = str(state.get(f"input_text.keenect_zone_{slot}_name") or "").strip().lower().replace(" ", "_")
+            if name not in ZONES:
+                problems.append(f"room {slot} ({name or 'no name'}) is not controlled, check its settings")
+        for zn, zone in ZONES.items():
+            for e in [zone["temp_sensor"], zone["thermostat"]] + zone["vents"]:
+                try:
+                    state.get(e)
+                except NameError:
+                    problems.append(f"{zn}: {e} does not exist")
+        if not problems:
+            return
+        title, text = "Heating: room setup problem", "; ".join(problems)
+        log.error(f"keenect: zone setup - {text}")
+        persistent_notification.create(title=title, message=text, notification_id="keenect_zone_setup")
+        service.call("notify", "mobile_app_itelephone", title=title, message=text,
+                     data={"push": {"interruption-level": "time-sensitive"}}, blocking=True)
+    except Exception as e:
+        log.error(f"keenect: zone setup check failed: {e}")
 
 
 def _build_derived_maps():
@@ -785,6 +853,8 @@ WARMUP_FIXED_DELAY = 120  # fallback/max delay (seconds)
 SHORT_CYCLE_COOL_MIN = 300  # minimum seconds between cool off and next cool on
 SHORT_CYCLE_HEAT_MIN = 120  # minimum seconds between heat off and next heat on
 MIN_RUN_TIME = 180          # minimum seconds HVAC must run before turning off
+ZONE_CHECK_SECONDS = 300    # after a start: report missing rooms and entities
+TEMP_GAP_SECONDS = 45       # furnace on: the calling room may miss its temperature this long
 SENSOR_FAIL_ALERT = 3       # consecutive None readings before alert (~45s at 15s eval)
 SENSOR_FAIL_NEUTRAL = 10    # consecutive None readings before moving vents to neutral (~2.5min)
 
@@ -978,6 +1048,7 @@ _st = {
     "outdoor_temp_last_changed": 0.0,  # timestamp when value last changed
     # Safety: consecutive all-None eval counter (debounce emergency shutoff)
     "all_none_count": 0,
+    "temp_gap_since": None,     # furnace on, no temperature from the calling room since
     # ETA: per-zone rolling (timestamp, temp) buffer for rate/ETA computation
     "zone_temp_history": {},
     "idle_temps": {},           # zone -> [(time, temp)] of the current idle period
@@ -1701,13 +1772,11 @@ def _hvac_turn_off(emergency=False):
     _st["warmup_start"] = None
     _st["last_hvac_off_time"] = time_mod.time()
 
-    # Schedule delayed vent closure (checked in periodic eval)
-    # Skip if recirculation or continuous circulation is active (vents should stay open)
-    if not _st["recirc_active"] and not _circ_enabled():
-        _st["hvac_off_time"] = time_mod.time()
-        _st["vents_closed_after_off"] = False
-        delay = _vent_delay()
-        log.info(f"keenect: vent closure in {delay}s (timer-based)")
+    # Schedule delayed vent closure (checked in periodic eval), also with circulation
+    # on: it may end before the blower has run down.
+    _st["hvac_off_time"] = time_mod.time()
+    _st["vents_closed_after_off"] = False
+    log.info(f"keenect: vent closure in {_vent_delay()}s (timer-based)")
 
 
 # ---------------------------------------------------------------------------
@@ -2996,9 +3065,8 @@ def _eval_master_pass():
         log.warning("keenect: bypass ended - resuming vent control")
         # The backup thermostat may have run until now: guard the next start.
         _st["last_hvac_off_time"] = time_mod.time()
-        if not _circ_enabled():
-            _st["hvac_off_time"] = time_mod.time()
-            _st["vents_closed_after_off"] = False
+        _st["hvac_off_time"] = time_mod.time()
+        _st["vents_closed_after_off"] = False
 
     if not _enabled():
         if _st["hvac_on"]:
@@ -3038,6 +3106,9 @@ def _eval_master_pass():
         else:
             none_zones.append(zn)
             fc = _st["sensor_fail_count"].get(zn, 0) + 1
+            if (_st["zone_states"].get(zn) in ("HEATING", "COOLING") and _st["temp_gap_since"] is not None
+                    and now - _st["temp_gap_since"] < TEMP_GAP_SECONDS):
+                fc = min(fc, SENSOR_FAIL_NEUTRAL - 1)  # still waiting for it, see below
             _st["sensor_fail_count"][zn] = fc
             if fc == SENSOR_FAIL_ALERT:
                 log.warning(f"keenect: sensor failure alert - {zn} returned None {fc} times")
@@ -3061,41 +3132,43 @@ def _eval_master_pass():
                 _set_vent(zn, fan_vo)
                 _st["sensor_fail_parked"] = True
 
+    # The furnace runs for a room whose temperature is missing right now. Usually one
+    # MQTT hiccup: go on as before for a moment, then count the room as not calling.
+    calling = [z for z, r in results.items() if r["op"] in ("HEATING", "COOLING")]
+    # Not a sensor known to be silent or frozen: that one has waited long enough.
+    lost_callers = [] if _gw1000_frozen() else [
+        z for z in none_zones if _st["zone_states"].get(z) in ("HEATING", "COOLING")
+        and not _sensor_silent(str(ZONES[z].get("temp_sensor", "")))]
+    if (_st["hvac_on"] and lost_callers and not calling and not _st["stop_wanted"]
+            and _st["main_state"] == {"HEAT": "HEATING", "COOL": "COOLING"}.get(_hvac_mode())):
+        if _st["temp_gap_since"] is None:
+            _st["temp_gap_since"] = now
+            log.warning(f"keenect: no temperature from {lost_callers}, furnace stays on for up to {TEMP_GAP_SECONDS}s")
+        if now - _st["temp_gap_since"] < TEMP_GAP_SECONDS:
+            _track_cost()
+            _update_status()
+            _save_if_changed()
+            return True
+    else:
+        _st["temp_gap_since"] = None
+
     # Emergency: ALL zones returning None while HVAC is on
     if len(none_zones) == len(ZONES) and _st.get("hvac_on"):
         _st["all_none_count"] = _st.get("all_none_count", 0) + 1
-        if _st["all_none_count"] < 3:
-            log.warning(
-                f"keenect: all-zone sensor failure #{_st['all_none_count']}/3 "
-                f"(debouncing - need 3 consecutive before emergency shutoff)"
-            )
-        else:
-            log.error(
-                f"keenect: EMERGENCY - ALL zone sensors None for {_st['all_none_count']} "
-                f"consecutive evals while HVAC on, forcing off"
-            )
-            # Direct push commands — bypass normal _hvac_turn_off checks
-            _hvac_push(3)   # heatOff
-            _hvac_push(5)   # coolOff
-            _hvac_push(7)   # fanOff
-            _st["main_state"] = "IDLE"
-            _st["hvac_on"] = False
-            _st["warmup_start"] = None
-            # NOTE: intentionally NOT stamping last_hvac_off_time here so the
-            # short-cycle guard does NOT arm on a sensor-failure-driven shutoff.
-            # Cooling can resume immediately when sensors return.
+        log.error("keenect: EMERGENCY - ALL zone sensors None while HVAC on, forcing off")
+        _hvac_turn_off(emergency=True)  # if it fails, the next evaluation tries again
+        if _st["all_none_count"] == 1:
             try:
                 persistent_notification.create(
                     title="Keenect: EMERGENCY SHUTOFF",
-                    message="ALL zone temperature sensors returned None for 3+ consecutive "
-                            "evaluations. HVAC has been force-shut-off. Check sensor "
-                            "connectivity immediately.",
+                    message="No zone temperature sensor has a reading. HVAC has been "
+                            "force-shut-off. Check sensor connectivity immediately.",
                     notification_id="keenect_emergency_shutoff",
                 )
             except Exception:
                 pass
-            _save_if_changed()
-            return True
+        _save_if_changed()
+        return True
     else:
         # At least one zone healthy — reset the debounce counter
         if _st.get("all_none_count", 0) > 0:
@@ -3251,16 +3324,17 @@ def _check_vent_closure_timer(now):
         _st["hvac_off_time"] = None
         _st["vents_closed_after_off"] = True
         return
-    if _st["recirc_active"] or _circ_enabled():
-        return
 
     elapsed = now - _st["hvac_off_time"]
     delay = _vent_delay()
     if elapsed >= delay:
         if not _relays_confirmed_off():
             return  # it may still run; _check_consistency closes them after 10 min
-        log.info(f"keenect: closing all vents ({elapsed:.0f}s since HVAC off)")
-        for zn in ZONES:
+        # Circulation keeps its vents open.
+        zones = [] if _st["recirc_active"] or _circ_enabled() else list(ZONES)
+        if zones:
+            log.info(f"keenect: closing all vents ({elapsed:.0f}s since HVAC off)")
+        for zn in zones:
             # Not a room that calls (its start waits for the off time) or that the next eval parks.
             if (_st["zone_states"].get(zn) not in ("HEATING", "COOLING")
                     and _st["sensor_fail_count"].get(zn, 0) < SENSOR_FAIL_NEUTRAL):
@@ -3274,6 +3348,9 @@ def _check_vent_closure_timer(now):
 # ---------------------------------------------------------------------------
 def _check_recirc():
     if not _recirc_enabled() or not _enabled():
+        if _st["recirc_active"]:
+            _stop_recirc("Disabled")
+        _st["last_all_idle"] = None
         return
 
     if _peak_lockout():
@@ -3315,6 +3392,8 @@ def _stop_recirc(reason=""):
     _st["last_all_idle"] = None
     if not _circ_enabled():
         _hvac_push(7)  # fanOff
+    if not _st["vents_closed_after_off"]:
+        return  # heat or AC just ended: the closure timer does it
     for zn in ZONES:
         if _st["zone_states"].get(zn, "IDLE") == "IDLE":
             _close_zone(zn)
@@ -3335,7 +3414,8 @@ def _check_consistency():
         age = time_mod.time() - _st["hvac_off_time"]
         if age > 600:  # 10 minutes - way past any reasonable delay
             log.warning(f"keenect: consistency - stale hvac_off_time ({age:.0f}s), closing vents")
-            _close_all_vents()
+            if not _st["recirc_active"] and not _circ_enabled():
+                _close_all_vents()
             _st["vents_closed_after_off"] = True
             _st["hvac_off_time"] = None
             _save_if_changed()
@@ -3559,18 +3639,16 @@ def _save_saved_setpoints_state():
 def _restore_saved_setpoints_state():
     """Restore _st["saved_setpoints"] after a restart (FIX B, 2.6.10).
 
-    Only repopulates the in-memory dict — never writes a setpoint itself. The
-    restored value is only ever APPLIED at the away→off transition in
-    on_away_change(), exactly like the in-memory value was already used
-    before this fix. A restored entry for a zone whose away boolean is
-    currently off, or that no longer exists in ZONES (deleted from config),
-    is dropped silently (debug log) rather than applied — restoring is not
-    supposed to re-arm away mode on its own."""
+    A zone still away gets its entry back in memory; on_away_change() applies
+    it when away ends. An entry of a zone that is no longer away was never
+    applied: away ended while the script was not running, so it is applied here
+    (2.8.9), but only to a setpoint that still has the away value. Entries of
+    zones that no longer exist are dropped."""
     try:
         raw = state.get(SAVED_SETPOINTS_ENTITY)
         if raw in (None, "", " ", "unknown", "unavailable"):
             return
-        restored = {}
+        restored, ended = {}, {}
         for part in raw.split(";"):
             fields = part.split(":")
             if len(fields) != 3:
@@ -3583,16 +3661,28 @@ def _restore_saved_setpoints_state():
             if zn not in ZONES:
                 log.debug(f"keenect: dropping restored saved_setpoints for unknown zone code {code!r}")
                 continue
-            if state.get(f"input_boolean.away_{zn}") != "on":
-                log.debug(f"keenect: dropping restored saved_setpoints for {zn} (away not currently on)")
-                continue
             try:
-                restored[zn] = {"heat": float(heat), "cool": float(cool)}
+                vals = {"heat": float(heat), "cool": float(cool)}
             except ValueError:
                 continue
+            if state.get(f"input_boolean.away_{zn}") == "off":
+                ended[zn] = vals
+            else:
+                restored[zn] = vals
         if restored:
             _st["saved_setpoints"] = restored
             log.info(f"keenect: restored saved_setpoints for {len(restored)} away zone(s)")
+        away = {"heat": _float("input_number.away_heat_setpoint", 55.0),
+                "cool": _float("input_number.away_cool_setpoint", 85.0)}
+        for zn, vals in ended.items():
+            for kind in ("heat", "cool"):
+                key = f"input_number.{zn}_{kind}_setpoint"
+                if _float(key) == away[kind]:
+                    _st["setpoint_user_pending"][zn] = ("Away off", time_mod.time())
+                    input_number.set_value(entity_id=key, value=vals[kind])
+                    log.warning(f"keenect: {zn} away ended without the script - {kind} setpoint back to {vals[kind]}")
+        if ended:
+            _save_saved_setpoints_state()
     except Exception as e:
         log.warning(f"keenect: failed to restore saved_setpoints state: {e}")
 
@@ -3971,7 +4061,7 @@ def on_startup():
         else:
             _st["hvac_on"] = False
             _st["main_state"] = "IDLE"
-            if was_main_state in ("HEATING", "COOLING") and not _circ_enabled():
+            if was_main_state in ("HEATING", "COOLING"):
                 # It just stopped, or HA cannot see that it still runs. The next
                 # heartbeat (60 s) stops it, then comes the blower delay.
                 _st["hvac_off_time"] = time_mod.time() + 60
@@ -4012,6 +4102,7 @@ def on_startup():
         if was_on:
             log.info("keenect: startup - was_on=True, will re-arm via eval")
         log.info(f"keenect: startup - restored zone_states={_st['zone_states']}")
+        task.create(_check_zone_setup)
         _restore_setpoint_log()
         _restore_vent_health_state()
         _restore_saved_setpoints_state()
@@ -4117,7 +4208,8 @@ def _on_apply_config(**kwargs):
     global ZONES, PASSIVE_ZONES, ZONE_DEFAULTS
     log.info("keenect: applying config changes")
     _persist_zone_config()  # Save selections to input_text first
-    _load_zone_config()
+    _load_zone_config(use_saved=False)  # the dropdowns are what the user wants
+    task.create(_check_zone_setup)
     _build_derived_maps()
     if not ZONES:
         log.warning("keenect: no zones from helpers after apply, using hardcoded fallback")
@@ -4380,7 +4472,7 @@ def _circ_stop_effects():
     """
     if not _st["hvac_on"] and not _st["recirc_active"]:
         _hvac_push(7)  # fanOff
-        if _all_idle():
+        if _all_idle() and _st["vents_closed_after_off"]:  # else the closure timer does it
             _close_all_vents()
 
 
@@ -4668,8 +4760,9 @@ def periodic_consistency():
         log.error(f"keenect: periodic_consistency crashed: {e}")
 
 
+@state_trigger("input_boolean.enable_recirculation")
 @time_trigger("cron(*/3 * * * *)")
-def periodic_recirc():
+def periodic_recirc(**kwargs):
     try:
         _check_recirc()
     except Exception as e:
